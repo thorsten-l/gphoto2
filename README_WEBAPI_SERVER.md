@@ -8,7 +8,7 @@ I need to control my camera via a small embedded controller so i decided to impl
 [mongoose](https://github.com/cesanta/mongoose) HTTP server. It is built
 together with `gphoto2` from this repository.
 
-Current versions: WebAPI server 1.0.0, gphoto2 2.5.32.1, mongoose 7.24
+Current versions: WebAPI server 1.0.2, gphoto2 2.5.32.1, mongoose 7.24
 (bundled in `gphoto2/mongoose`), tested with libgphoto2 2.5.34 and a
 Canon EOS 550D.
 
@@ -109,7 +109,7 @@ a gphoto2 result code, `0` means OK, a negative value is an error
   ```jsonc
   {
     result: [
-      { name: "webapi_server", version: "1.0.0" },
+      { name: "webapi_server", version: "1.0.2" },
       { name: "gphoto2", version: "2.5.32.1", libs: "gcc, popt(m), exif, cdk, no aa, jpeg, readline, mongoose" },
       { name: "libgphoto2", version: "2.5.34", libs: "standard camlibs, gcc, no ltdl, EXIF" },
       { name: "libgphoto2_port", version: "0.12.2", libs: "iolibs: disk ptpip serial usb1 usbdiskdirect usbscsi, ..." },
@@ -291,9 +291,18 @@ Manual shutter control like the shutter button (Canon EOS remote release):
 
 - `http://<server ip>:8866/api/capture-movie` 
 
-  online preview as motion jpeg stream 
-  
-  *ATTENTION: Only one stream is supported!*
+  online preview as motion jpeg stream (`multipart/x-mixed-replace`), e.g.
+  `<img src="http://<server ip>:8866/api/capture-movie">`. The frames are
+  captured in the server's main loop; several streams at the same time get
+  the same frames, other API calls are answered between the frames. While a
+  capture (e.g. a long exposure) runs, the stream pauses.
+
+- `http://<server ip>:8866/api/preview/stop`
+
+  close all `capture-movie` streams and end the live view, i.e. the mirror
+  goes down (Canon EOS config `viewfinder` = 0). The next `capture-movie` or
+  `show-preview` starts the live view again.
+  Response `{ streams_closed: 1, return_code: 0 }`.
 
 ### server
 

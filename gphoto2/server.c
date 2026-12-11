@@ -240,60 +240,63 @@ show_preview(struct mg_connection *c)
   return GP_OK;
 }
 
-static void start_thread(void (*f)(void *), void *p)
+/*
+ * capture-movie: motion JPEG stream (multipart/x-mixed-replace)
+ *
+ * Streams are served from the server's main loop, not from threads: after
+ * every mg_mgr_poll() one live view frame is captured and sent to all open
+ * stream connections (c->data[0] == 'M'). So only one thread uses the
+ * camera, closed connections simply disappear from mgr->conns, and other
+ * API calls are handled between the frames.
+ * (The former producer thread kept a pointer to the connection, which
+ * mongoose frees on close: the thread never stopped and several threads
+ * used the camera at the same time - the stream froze.)
+ */
+#define MOVIE_BOUNDARY "gphoto2webapi"
+/* do not queue more than this per connection (slow client: skip frames) */
+#define MOVIE_MAX_QUEUED (512 * 1024)
+
+/* returns the number of open stream connections, -1 on a camera error */
+static int stream_movie_frames(struct mg_mgr *mgr)
 {
+  static CameraFile *file = NULL;
+  struct mg_connection *c;
+  const char *data = NULL;
+  unsigned long int size = 0;
+  int streams = 0, ready = 0;
 
-#ifdef _WIN32
-  _beginthread((void(__cdecl *)(void *))f, 0, p);
-#else
-
-#define closesocket(x) close(x)
-
-#undef __USE_EXTERN_INLINES
-#include <pthread.h>
-
-  pthread_t thread_id = (pthread_t)0;
-  pthread_attr_t attr;
-  (void)pthread_attr_init(&attr);
-  (void)pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-  pthread_create(&thread_id, &attr, (void *(*)(void *))f, p);
-  pthread_attr_destroy(&attr);
-
-#endif
-}
-
-static void producer_thread_function_d(void *param)
-{
-  char buffer[256];
-
-  CameraFile *file;
-  char *data = NULL;
-  unsigned long int size;
-
-  struct mg_connection *c = (struct mg_connection *)(size_t)param;
-  // uint64_t counter = 1l;
-  int r;
-
-  r = gp_file_new(&file);
-
-  while (r == GP_OK && c->is_closing == 0)
+  for (c = mgr->conns; c != NULL; c = c->next)
   {
-    // MG_INFO(("d - get frame %lu", counter++));
-    r = gp_camera_capture_preview(p->camera, file, p->context);
-    gp_file_get_data_and_size(file, (const char **)&data, &size);
-
-    if (data == NULL || size == 0)
-      continue; // Skip on file read error
-
-    sprintf(buffer,
-            "--foo\r\nContent-Type: image/jpeg\r\n"
-            "Content-Length: %lu\r\n\r\n",
-            (unsigned long)size);
-    send(FD(c), (char *)buffer, strlen(buffer), 0);
-    send(FD(c), (char *)data, size, 0);
-    send(FD(c), (char *)"\r\n", 2, 0);
-    c->recv.len = 0;
+    if (c->data[0] == 'M' && !c->is_closing && !c->is_draining)
+    {
+      streams++;
+      if (c->send.len < MOVIE_MAX_QUEUED)
+        ready++;
+    }
   }
+
+  if (ready == 0)
+    return streams;
+
+  if (file == NULL && gp_file_new(&file) != GP_OK)
+    return -1;
+
+  if (gp_camera_capture_preview(p->camera, file, p->context) != GP_OK ||
+      gp_file_get_data_and_size(file, &data, &size) != GP_OK ||
+      data == NULL || size == 0)
+    return -1;
+
+  for (c = mgr->conns; c != NULL; c = c->next)
+  {
+    if (c->data[0] == 'M' && !c->is_closing && !c->is_draining && c->send.len < MOVIE_MAX_QUEUED)
+    {
+      mg_printf(c, "--" MOVIE_BOUNDARY "\r\nContent-Type: image/jpeg\r\nContent-Length: %lu\r\n\r\n", size);
+      mg_send(c, data, size);
+      mg_send(c, "\r\n", 2);
+    }
+  }
+
+  return streams;
 }
 
 static void
@@ -527,20 +530,39 @@ handle_event(struct mg_connection *c, int ev, void *ev_data)
       MG_HTTP_CHUNK_END;
     }
 
+    else if (http_match_uri(hm, "/api/preview/stop"))
+    {
+      /* end all capture-movie streams and the live view (mirror down);
+       * the next capture-movie / show-preview starts the live view again */
+      struct mg_connection *s;
+      int closed = 0, ret;
+
+      for (s = c->mgr->conns; s != NULL; s = s->next)
+      {
+        if (s != c && s->data[0] == 'M' && !s->is_closing && !s->is_draining)
+        {
+          s->is_draining = 1; /* no more frames, close after sending */
+          closed++;
+        }
+      }
+
+      ret = set_config_action(p, "viewfinder", "0");
+
+      MG_HTTP_CHUNK_START;
+      mg_http_printf_chunk(c, "{\"streams_closed\":%d,\"return_code\":%d}\n", closed, ret);
+      MG_HTTP_CHUNK_END;
+    }
+
     else if (http_match_uri(hm, "/api/capture-movie"))
     {
+      /* frames are sent by stream_movie_frames() from the main loop */
       c->data[0] = 'M';
 
-      const char *http_header = "HTTP/1.1 200 OK\r\n"
-                                "Access-Control-Allow-Origin: *\r\n"
-                                "Cache-Control: no-cache\r\n"
-                                "Pragma: no-cache\r\nExpires: Thu, 01 Dec 1994 16:00:00 GMT\r\n"
-                                "Content-Type: multipart/x-mixed-replace; boundary=--foo\r\n\r\n";
-
-      send(FD(c), (char *)http_header, strlen(http_header), 0);
-      c->recv.len = 0;
-
-      start_thread(producer_thread_function_d, (void *)(size_t)c);
+      mg_printf(c, "%s", "HTTP/1.1 200 OK\r\n"
+                         "Access-Control-Allow-Origin: *\r\n"
+                         "Cache-Control: no-cache\r\n"
+                         "Pragma: no-cache\r\nExpires: Thu, 01 Dec 1994 16:00:00 GMT\r\n"
+                         "Content-Type: multipart/x-mixed-replace; boundary=" MOVIE_BOUNDARY "\r\n\r\n");
     }
 
     else if (http_match_uri(hm, "/api/file/get/#"))
@@ -859,9 +881,13 @@ int webapi_server(GPParams *params)
   mg_mgr_init(&mgr);
   mg_http_listen(&mgr, webcfg.server_url, fn, NULL);
 
+  int streams = 0;
   do
   {
-    mg_mgr_poll(&mgr, 1000);
+    /* poll quickly while a capture-movie stream is open (a live view frame
+     * takes ~30 ms anyway), slow down after a camera error */
+    mg_mgr_poll(&mgr, streams > 0 ? 1 : (streams < 0 ? 200 : 1000));
+    streams = stream_movie_frames(&mgr);
   } while (webcfg.server_done == FALSE);
 
   mg_mgr_poll(&mgr, 1000);
