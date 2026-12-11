@@ -993,7 +993,7 @@ print_version_action (GPParams __unused__ *p)
 		  "\n"
 		  "This version of %s is using the following software versions and options:\n"),
 		PROGNAME, PACKAGE_NAME, PACKAGE_VERSION,
-		2021, /* year of release! */
+		2025, /* year of release! */
 		PROGNAME
 		);
 
