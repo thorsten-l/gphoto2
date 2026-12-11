@@ -1131,6 +1131,321 @@ wait_and_handle_event(struct mg_connection *c, long waittime, CameraEventType *t
   return result;
 }
 
+#define TRIGGER_IDLE_MS 1000
+
+static void
+timeval_add_ms(struct timeval *tv, long ms)
+{
+  tv->tv_sec += ms / 1000;
+  tv->tv_usec += (ms % 1000) * 1000;
+  if (tv->tv_usec >= 1000000)
+  {
+    tv->tv_sec++;
+    tv->tv_usec -= 1000000;
+  }
+}
+
+/*
+ * Wait for the files of a capture that was started asynchronously.
+ *
+ * The new files are announced as GP_EVENT_FILE_ADDED (RAW+JPEG = two
+ * events). Collect them until no event arrived for TRIGGER_IDLE_MS after
+ * the last file, or until timeout_ms has passed. Prints the elements of an
+ * "images" JSON array (same format as capture_generic).
+ */
+static int
+collect_captured_files(struct mg_connection *c, long timeout_ms, int *filenumber)
+{
+  struct timeval deadline, idle_deadline = {0, 0};
+  int result;
+
+  gettimeofday(&deadline, NULL);
+  timeval_add_ms(&deadline, timeout_ms);
+
+  for (;;)
+  {
+    CameraEventType evtype = GP_EVENT_UNKNOWN;
+    void *data = NULL;
+    long waittime = timediff_now(&deadline);
+
+    if (*filenumber > 0)
+    {
+      long idle = timediff_now(&idle_deadline);
+      if (idle < waittime)
+        waittime = idle;
+    }
+    if (waittime <= 0)
+      break;
+
+    result = gp_camera_wait_for_event(gp_params.camera, waittime, &evtype, &data, gp_params.context);
+    if (result != GP_OK)
+      return result;
+
+    if (evtype == GP_EVENT_FILE_ADDED)
+    {
+      result = save_captured_file(c, (CameraFilePath *)data, 0, (*filenumber)++);
+      free(data);
+      if (result != GP_OK)
+        return result;
+      gettimeofday(&idle_deadline, NULL);
+      timeval_add_ms(&idle_deadline, TRIGGER_IDLE_MS);
+    }
+    else if (evtype == GP_EVENT_TIMEOUT)
+    {
+      if (*filenumber > 0)
+        break;
+    }
+    else if (evtype != GP_EVENT_CAPTURE_COMPLETE)
+    {
+      free(data);
+    }
+  }
+
+  return GP_OK;
+}
+
+/*
+ * Trigger a capture and report the resulting files.
+ * gp_camera_trigger_capture() returns immediately, so wait for the files.
+ */
+int trigger_capture_wait(struct mg_connection *c, long timeout_ms)
+{
+  int filenumber = 0;
+
+  CR(gp_camera_trigger_capture(gp_params.camera, gp_params.context));
+  return collect_captured_files(c, timeout_ms, &filenumber);
+}
+
+/* libgphoto2 compares config values with its own (translated) strings */
+#ifdef ENABLE_NLS
+#define LIBGPHOTO2_STR(s) dgettext("libgphoto2-6", s)
+#else
+#define LIBGPHOTO2_STR(s) (s)
+#endif
+
+/* TRUE if the shutter speed is set to Bulb (Canon EOS: mode M only) */
+int bulb_mode_active(void)
+{
+  CameraWidget *widget = NULL;
+  const char *value = NULL;
+  int active = FALSE;
+
+  if (gp_camera_get_single_config(gp_params.camera, "shutterspeed", &widget, gp_params.context) != GP_OK)
+    return FALSE;
+
+  if (gp_widget_get_value(widget, &value) == GP_OK && value != NULL)
+  {
+    active = (strcasecmp(value, "bulb") == 0) ||
+             (strcmp(value, LIBGPHOTO2_STR("Bulb")) == 0);
+  }
+
+  gp_widget_free(widget);
+  return active;
+}
+
+/* press/release the Canon EOS remote release. Uses the single config call:
+ * set_config_action() reads the whole config tree first, which delays the
+ * command by a variable amount and would falsify the bulb timing. */
+static int
+set_remote_release(const char *value)
+{
+  CameraWidget *widget = NULL;
+  int ret;
+
+  ret = gp_camera_get_single_config(gp_params.camera, "eosremoterelease", &widget, gp_params.context);
+  if (ret != GP_OK)
+    return ret;
+
+  ret = gp_widget_set_value(widget, LIBGPHOTO2_STR(value));
+  if (ret == GP_OK)
+    ret = gp_camera_set_single_config(gp_params.camera, "eosremoterelease", widget, gp_params.context);
+
+  gp_widget_free(widget);
+  return ret;
+}
+
+static long
+ms_since(const struct timeval *start)
+{
+  return -timediff_now(start);
+}
+
+/*
+ * Manual shutter control (Canon EOS remote release), like the shutter
+ * button: half press (autofocus/metering), full press (with AF; opens the
+ * shutter, e.g. for bulb exposures of any length), release.
+ * After a full press the release reports the new files like
+ * trigger_capture_wait(); after only a half press there are no files.
+ */
+static struct timeval shutter_pressed_at;
+static int shutter_state = SHUTTER_STATE_RELEASED;
+
+/* can be repeated: an already half pressed shutter is released half and
+ * pressed again, so the camera focuses again */
+int shutter_half_press(void)
+{
+  if (shutter_state == SHUTTER_STATE_FULL)
+    return GP_ERROR_CAMERA_BUSY; /* shutter is open, release first */
+
+  if (shutter_state == SHUTTER_STATE_HALF)
+    CR(set_remote_release("Release Half"));
+
+  CR(set_remote_release("Press Half AF"));
+  shutter_state = SHUTTER_STATE_HALF;
+  return GP_OK;
+}
+
+int shutter_full_press(void)
+{
+  CR(set_remote_release("Press Full AF"));
+  gettimeofday(&shutter_pressed_at, NULL);
+  shutter_state = SHUTTER_STATE_FULL;
+  return GP_OK;
+}
+
+int shutter_get_state(void)
+{
+  return shutter_state;
+}
+
+/* held_ms: time between full press and release command (-1 if not fully
+ * pressed via the API); state: shutter state before the release */
+int shutter_release(struct mg_connection *c, long *held_ms, int *state)
+{
+  int filenumber = 0;
+
+  *state = shutter_state;
+  *held_ms = (shutter_state == SHUTTER_STATE_FULL) ? ms_since(&shutter_pressed_at) : -1;
+  shutter_state = SHUTTER_STATE_RELEASED;
+
+  CR(set_remote_release("Release"));
+
+  if (*state == SHUTTER_STATE_HALF)
+    return GP_OK; /* only focused, no image */
+
+  return collect_captured_files(c, 30000L, &filenumber);
+}
+
+/* max. time between "press" and the opening of the shutter (autofocus) */
+#define BULB_OPEN_TIMEOUT_MS 15000
+/* fallback, if the camera does not report the last counter in time */
+#define BULB_RELEASE_SLACK_MS 250
+
+/*
+ * Long exposure (bulb) for Canon EOS bodies without the BulbStart command
+ * (e.g. EOS 550D): press the remote release (with AF), keep it pressed and
+ * release it after 'seconds'.
+ *
+ * The shutter opens only after the camera has focused, so the exposure time
+ * is measured from the opening of the shutter, not from the press command:
+ * while the shutter is open the camera sends "BulbExposureTime <n>" events,
+ * n = full seconds since the opening ("0" = shutter opened). Each event
+ * gives open <= now - n (events may arrive late, so use the earliest).
+ *
+ * The camera writes its last counter value as EXIF ExposureTime, so release
+ * as soon as the counter reaches 'seconds' (about 20-40 ms after the exact
+ * time); fall back to open + seconds + BULB_RELEASE_SLACK_MS.
+ *
+ * Then collect the files; with long exposure noise reduction the camera
+ * needs about as long again before it writes them.
+ * The caller has to make sure bulb_mode_active() is TRUE.
+ *
+ * open_delay_ms / exposure_ms: measured delay press -> shutter open and the
+ * measured exposure time (-1 if unknown).
+ */
+int capture_bulb(struct mg_connection *c, int seconds, long *open_delay_ms, long *exposure_ms)
+{
+  struct timeval pressed;
+  int result, release_result, filenumber = 0;
+  long open_ms = -1; /* shutter open, ms after press (-1 = not yet) */
+  long released_ms;
+
+  *open_delay_ms = -1;
+  *exposure_ms = -1;
+
+  CR(set_remote_release("Press Full AF"));
+  gettimeofday(&pressed, NULL);
+
+  result = GP_OK;
+  for (;;)
+  {
+    CameraEventType evtype = GP_EVENT_UNKNOWN;
+    void *data = NULL;
+    long now_ms = ms_since(&pressed);
+    long waittime;
+
+    if (open_ms < 0)
+    {
+      if (now_ms >= BULB_OPEN_TIMEOUT_MS)
+      {
+        result = GP_ERROR_TIMEOUT; /* shutter did not open (no focus?) */
+        break;
+      }
+      waittime = 200;
+    }
+    else
+    {
+      waittime = open_ms + seconds * 1000L + BULB_RELEASE_SLACK_MS - now_ms;
+      if (waittime <= 0)
+        break;
+      if (waittime > 200)
+        waittime = 200;
+    }
+
+    result = gp_camera_wait_for_event(gp_params.camera, waittime, &evtype, &data, gp_params.context);
+    if (result != GP_OK)
+      break;
+
+    if (evtype == GP_EVENT_UNKNOWN && data != NULL)
+    {
+      unsigned int n;
+      int counter_done = FALSE;
+      if (sscanf((const char *)data, "BulbExposureTime %u", &n) == 1)
+      {
+        long estimate = ms_since(&pressed) - n * 1000L;
+        if (estimate < 0)
+          estimate = 0;
+        if (open_ms < 0 || estimate < open_ms)
+          open_ms = estimate;
+        counter_done = (n >= (unsigned int)seconds);
+      }
+      free(data);
+      if (counter_done)
+        break;
+    }
+    else if (evtype == GP_EVENT_FILE_ADDED)
+    {
+      result = save_captured_file(c, (CameraFilePath *)data, 0, filenumber++);
+      free(data);
+      if (result != GP_OK)
+        break;
+    }
+    else if (evtype != GP_EVENT_TIMEOUT && evtype != GP_EVENT_CAPTURE_COMPLETE)
+    {
+      free(data);
+    }
+  }
+
+  /* always release the shutter, even after an error.
+   * The shutter closes while the command is processed: take the time after it. */
+  release_result = set_remote_release("Release");
+  released_ms = ms_since(&pressed);
+  printf("bulb: %d s requested, shutter open %ld ms after press, released after %ld ms\n",
+         seconds, open_ms, released_ms - open_ms);
+  fflush(stdout);
+
+  if (open_ms >= 0)
+  {
+    *open_delay_ms = open_ms;
+    *exposure_ms = released_ms - open_ms;
+  }
+
+  CR(result);
+  CR(release_result);
+
+  return collect_captured_files(c, (seconds < 30 ? 30 : seconds) * 1000L + 10000L, &filenumber);
+}
+
 int capture_generic(struct mg_connection *c, CameraCaptureType type, const char __unused__ *name, int download)
 {
   CameraFilePath path;

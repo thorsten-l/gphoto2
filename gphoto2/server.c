@@ -104,6 +104,13 @@ typedef int SOCKET;
 
 #define FD(c_) ((SOCKET)(size_t)(c_)->fd)
 
+/* http_match_uri() was removed in mongoose 7.14; mg_match() uses the same glob syntax */
+static bool
+http_match_uri(const struct mg_http_message *hm, const char *glob)
+{
+  return mg_match(hm->uri, mg_str(glob), NULL);
+}
+
 //////////////////////////////////////////////////////////////////////////////////////
 
 WebAPIServerConfig webcfg;
@@ -116,11 +123,16 @@ static const char *http_chunked_header = "HTTP/1.1 200 OK\r\n"
                                          "Content-Type: application/json\r\n"
                                          "Transfer-Encoding: chunked\r\n\r\n";
 
-static const char *content_type_application_json = "Content-Type: application/json\r\n";
+static const char *content_type_application_json = "Content-Type: application/json\r\n"
+                                                   "Access-Control-Allow-Origin: *\r\n";
 static const char *content_type_text_html = "Content-Type: text/html\r\n";
 
 #define MG_HTTP_CHUNK_START mg_printf(c, http_chunked_header)
 #define MG_HTTP_CHUNK_END mg_http_printf_chunk(c, "")
+
+/* the server is blocked during a bulb exposure and browsers give up on
+ * requests without any response after ~5 minutes */
+#define BULB_MAX_SECONDS 240
 
 
 static void
@@ -285,13 +297,13 @@ static void producer_thread_function_d(void *param)
 }
 
 static void
-fn(struct mg_connection *c, int ev, void *ev_data, void *fn_data)
+handle_event(struct mg_connection *c, int ev, void *ev_data)
 {
   if (ev == MG_EV_HTTP_MSG)
   {
     struct mg_http_message *hm = (struct mg_http_message *)ev_data;
 
-    if ( webcfg.html_root[0] == 0 && mg_http_match_uri(hm, "/"))
+    if ( webcfg.html_root[0] == 0 && http_match_uri(hm, "/"))
     {
       server_http_version(c);
       return;
@@ -305,7 +317,7 @@ fn(struct mg_connection *c, int ev, void *ev_data, void *fn_data)
 
       mg_http_creds(hm, remote_user, sizeof(remote_user), password, sizeof(password));
 
-      if (mg_http_match_uri(hm, "/api/#"))
+      if (http_match_uri(hm, "/api/#"))
       {
         if (remote_user[0] == 0 || strncmp(remote_user, webcfg.auth_user, WEBCFG_STR_LEN) != 0 || password[0] == 0 || strncmp(password, webcfg.auth_password, WEBCFG_STR_LEN) != 0)
         {
@@ -315,32 +327,112 @@ fn(struct mg_connection *c, int ev, void *ev_data, void *fn_data)
       }
     }
 
-    if (mg_http_match_uri(hm, "/api/version"))
+    if (http_match_uri(hm, "/api/version"))
     {
       server_http_version(c);
     }
 
-    else if (mg_http_match_uri(hm, "/api/server/shutdown"))
+    else if (http_match_uri(hm, "/api/server/shutdown"))
     {
       http_200(c,0);
       webcfg.server_done = TRUE;
     }
 
-    else if (mg_http_match_uri(hm, "/api/auto-detect"))
+    else if (http_match_uri(hm, "/api/auto-detect"))
     {
       MG_HTTP_CHUNK_START;
       auto_detect_action(c, p);
       MG_HTTP_CHUNK_END;
     }
 
-    else if (mg_http_match_uri(hm, "/api/trigger-capture"))
+    else if (http_match_uri(hm, "/api/trigger-capture"))
     {
+      /* optional ?timeout=<ms>: max. time to wait for the new files (default 10s) */
+      char value[16];
+      long timeout_ms = 10000;
+      if (mg_http_get_var(&hm->query, "timeout", value, sizeof(value)) > 0)
+      {
+        timeout_ms = atol(value);
+        if (timeout_ms < 0)
+          timeout_ms = 0;
+        if (timeout_ms > 60000)
+          timeout_ms = 60000;
+      }
       MG_HTTP_CHUNK_START;
-      mg_http_printf_chunk(c, "{\"return_code\":%d}\n", gp_camera_trigger_capture(p->camera, p->context));
+      mg_http_printf_chunk(c, "{ \"images\":[");
+      mg_http_printf_chunk(c, "],\"return_code\":%d}\n", trigger_capture_wait(c, timeout_ms));
       MG_HTTP_CHUNK_END;
     }
 
-    else if (mg_http_match_uri(hm, "/api/show-preview"))
+    else if (http_match_uri(hm, "/api/shutter/half-press"))
+    {
+      http_200(c, shutter_half_press());
+    }
+
+    /* /api/shutter/press: alias for full-press (server 0.0.16) */
+    else if (http_match_uri(hm, "/api/shutter/full-press") || http_match_uri(hm, "/api/shutter/press"))
+    {
+      http_200(c, shutter_full_press());
+    }
+
+    else if (http_match_uri(hm, "/api/shutter/state"))
+    {
+      static const char *names[] = {"released", "half", "full"};
+      MG_HTTP_CHUNK_START;
+      mg_http_printf_chunk(c, "{\"state\":\"%s\",\"return_code\":0}\n", names[shutter_get_state()]);
+      MG_HTTP_CHUNK_END;
+    }
+
+    else if (http_match_uri(hm, "/api/shutter/release"))
+    {
+      static const char *names[] = {"released", "half", "full"};
+      long held_ms;
+      int ret, state;
+      MG_HTTP_CHUNK_START;
+      mg_http_printf_chunk(c, "{ \"images\":[");
+      ret = shutter_release(c, &held_ms, &state);
+      mg_http_printf_chunk(c, "],\"released_from\":\"%s\",\"held_ms\":%ld,\"return_code\":%d}\n",
+                           names[state], held_ms, ret);
+      MG_HTTP_CHUNK_END;
+    }
+
+    else if (http_match_uri(hm, "/api/capture-bulb"))
+    {
+      /* long exposure: ?seconds=<1..BULB_MAX_SECONDS>, needs shutter speed "Bulb" (mode M) */
+      char value[16];
+      int seconds = 0;
+      if (mg_http_get_var(&hm->query, "seconds", value, sizeof(value)) > 0)
+        seconds = atoi(value);
+
+      if (seconds < 1 || seconds > BULB_MAX_SECONDS)
+      {
+        mg_http_reply(c, 400, content_type_application_json,
+                      "{\"images\":[],\"error_message\":\"seconds must be 1..%d\",\"return_code\":%d}\n",
+                      BULB_MAX_SECONDS, GP_ERROR_BAD_PARAMETERS);
+      }
+      else if (!bulb_mode_active())
+      {
+        mg_http_reply(c, 409, content_type_application_json,
+                      "{\"images\":[],\"error_message\":\"shutter speed is not set to Bulb (mode M)\",\"return_code\":%d}\n",
+                      GP_ERROR_BAD_PARAMETERS);
+      }
+      else
+      {
+        long open_delay_ms, exposure_ms;
+        int ret;
+        MG_HTTP_CHUNK_START;
+        mg_http_printf_chunk(c, "{ \"images\":[");
+        ret = capture_bulb(c, seconds, &open_delay_ms, &exposure_ms);
+        mg_http_printf_chunk(c, "],\"seconds\":%d,\"shutter_open_delay_ms\":%ld,\"exposure_ms\":%ld",
+                             seconds, open_delay_ms, exposure_ms);
+        if (ret == GP_ERROR_TIMEOUT)
+          mg_http_printf_chunk(c, ",\"error_message\":\"shutter did not open - autofocus failed?\"");
+        mg_http_printf_chunk(c, ",\"return_code\":%d}\n", ret);
+        MG_HTTP_CHUNK_END;
+      }
+    }
+
+    else if (http_match_uri(hm, "/api/show-preview"))
     {
       int ret = show_preview(c);
 
@@ -350,7 +442,7 @@ fn(struct mg_connection *c, int ev, void *ev_data, void *fn_data)
       }
     }
 
-    else if (mg_http_match_uri(hm, "/api/config/list"))
+    else if (http_match_uri(hm, "/api/config/list"))
     {
       MG_HTTP_CHUNK_START;
       mg_http_printf_chunk(c, "{");
@@ -358,7 +450,7 @@ fn(struct mg_connection *c, int ev, void *ev_data, void *fn_data)
       MG_HTTP_CHUNK_END;
     }
 
-    else if (mg_http_match_uri(hm, "/api/config/list-all"))
+    else if (http_match_uri(hm, "/api/config/list-all"))
     {
       MG_HTTP_CHUNK_START;
       mg_http_printf_chunk(c, "{");
@@ -366,15 +458,15 @@ fn(struct mg_connection *c, int ev, void *ev_data, void *fn_data)
       MG_HTTP_CHUNK_END;
     }
 
-    else if (mg_http_match_uri(hm, "/api/config/set-index/#"))
+    else if (http_match_uri(hm, "/api/config/set-index/#"))
     {
       int ret = -1;
 
-      if (hm->query.ptr[1] == '=' && hm->uri.len >= 22)
+      if (hm->query.len >= 2 && hm->query.buf[1] == '=' && hm->uri.len >= 22)
       {
         char buffer[256];
         char index[4];
-        strncpy(buffer, hm->uri.ptr, MIN((int)hm->uri.len, 255));
+        strncpy(buffer, hm->uri.buf, MIN((int)hm->uri.len, 255));
         buffer[MIN((int)hm->uri.len, 255)] = 0;
         char *name = buffer + 21;
 
@@ -386,10 +478,10 @@ fn(struct mg_connection *c, int ev, void *ev_data, void *fn_data)
       http_200( c, ret );
     }
 
-    else if (mg_http_match_uri(hm, "/api/config/get/#"))
+    else if (http_match_uri(hm, "/api/config/get/#"))
     {
       char buffer[256];
-      strncpy(buffer, hm->uri.ptr, MIN((int)hm->uri.len, 255));
+      strncpy(buffer, hm->uri.buf, MIN((int)hm->uri.len, 255));
       buffer[MIN((int)hm->uri.len, 255)] = 0;
       char *name = buffer + 15;
 
@@ -399,14 +491,14 @@ fn(struct mg_connection *c, int ev, void *ev_data, void *fn_data)
       MG_HTTP_CHUNK_END;
     }
 
-    else if (mg_http_match_uri(hm, "/api/config/set/#"))
+    else if (http_match_uri(hm, "/api/config/set/#"))
     {
       int ret = -1;
-      if (hm->query.ptr[1] == '=' && hm->uri.len >= 16)
+      if (hm->query.len >= 2 && hm->query.buf[1] == '=' && hm->uri.len >= 16)
       {
         char buffer[256];
         char value[1024];
-        strncpy(buffer, hm->uri.ptr, MIN((int)hm->uri.len, 255));
+        strncpy(buffer, hm->uri.buf, MIN((int)hm->uri.len, 255));
         buffer[MIN((int)hm->uri.len, 255)] = 0;
         char *name = buffer + 15;
 
@@ -419,7 +511,7 @@ fn(struct mg_connection *c, int ev, void *ev_data, void *fn_data)
       http_200( c, ret );
     }
 
-    else if (mg_http_match_uri(hm, "/api/capture-image"))
+    else if (http_match_uri(hm, "/api/capture-image"))
     {
       MG_HTTP_CHUNK_START;
       mg_http_printf_chunk(c, "{ \"images\":[");
@@ -427,7 +519,7 @@ fn(struct mg_connection *c, int ev, void *ev_data, void *fn_data)
       MG_HTTP_CHUNK_END;
     }
 
-    else if (mg_http_match_uri(hm, "/api/capture-image-download"))
+    else if (http_match_uri(hm, "/api/capture-image-download"))
     {
       MG_HTTP_CHUNK_START;
       mg_http_printf_chunk(c, "{ \"images\":[");
@@ -435,9 +527,9 @@ fn(struct mg_connection *c, int ev, void *ev_data, void *fn_data)
       MG_HTTP_CHUNK_END;
     }
 
-    else if (mg_http_match_uri(hm, "/api/capture-movie"))
+    else if (http_match_uri(hm, "/api/capture-movie"))
     {
-      c->label[0] = 'M';
+      c->data[0] = 'M';
 
       const char *http_header = "HTTP/1.1 200 OK\r\n"
                                 "Access-Control-Allow-Origin: *\r\n"
@@ -451,12 +543,12 @@ fn(struct mg_connection *c, int ev, void *ev_data, void *fn_data)
       start_thread(producer_thread_function_d, (void *)(size_t)c);
     }
 
-    else if (mg_http_match_uri(hm, "/api/file/get/#"))
+    else if (http_match_uri(hm, "/api/file/get/#"))
     {
       if (hm->uri.len >= 14)
       {
         char buffer[256];
-        strncpy(buffer, hm->uri.ptr, MIN((int)hm->uri.len, 255));
+        strncpy(buffer, hm->uri.buf, MIN((int)hm->uri.len, 255));
         buffer[MIN((int)hm->uri.len, 255)] = 0;
         char *path = buffer + 13;
         if (get_file_http_common(c, path, GP_FILE_TYPE_NORMAL, FALSE ) != GP_OK)
@@ -466,12 +558,12 @@ fn(struct mg_connection *c, int ev, void *ev_data, void *fn_data)
       }
     }
 
-    else if (mg_http_match_uri(hm, "/api/file/download/#"))
+    else if (http_match_uri(hm, "/api/file/download/#"))
     {
       if (hm->uri.len >= 19)
       {
         char buffer[256];
-        strncpy(buffer, hm->uri.ptr, MIN((int)hm->uri.len, 255));
+        strncpy(buffer, hm->uri.buf, MIN((int)hm->uri.len, 255));
         buffer[MIN((int)hm->uri.len, 255)] = 0;
         char *path = buffer + 18;
         if (get_file_http_common(c, path, GP_FILE_TYPE_NORMAL, TRUE ) != GP_OK)
@@ -481,14 +573,14 @@ fn(struct mg_connection *c, int ev, void *ev_data, void *fn_data)
       }
     }
 
-    else if (mg_http_match_uri(hm, "/api/file/delete/#"))
+    else if (http_match_uri(hm, "/api/file/delete/#"))
     {
       if (hm->uri.len >= 17)
       {
         char buffer[256];
         char *filename = NULL, *folder = NULL;
 
-        strncpy(buffer, hm->uri.ptr, MIN((int)hm->uri.len, 255));
+        strncpy(buffer, hm->uri.buf, MIN((int)hm->uri.len, 255));
         buffer[MIN((int)hm->uri.len, 255)] = 0;
         char *path = buffer + 16;
 
@@ -519,12 +611,12 @@ fn(struct mg_connection *c, int ev, void *ev_data, void *fn_data)
       }
     }
 
-    else if (mg_http_match_uri(hm, "/api/file/list/#"))
+    else if (http_match_uri(hm, "/api/file/list/#"))
     {
       if (hm->uri.len >= 16)
       {
         char buffer[256];
-        strncpy(buffer, hm->uri.ptr, MIN((int)hm->uri.len, 255));
+        strncpy(buffer, hm->uri.buf, MIN((int)hm->uri.len, 255));
         buffer[MIN((int)hm->uri.len, 255)] = 0;
         char *path = buffer + 14;
         char *lastChar = path + strlen(path) - 1;
@@ -542,14 +634,14 @@ fn(struct mg_connection *c, int ev, void *ev_data, void *fn_data)
     }
 
 #ifdef HAVE_LIBEXIF
-    else if (mg_http_match_uri(hm, "/api/file/exif/#"))
+    else if (http_match_uri(hm, "/api/file/exif/#"))
     {
       if (hm->uri.len >= 15)
       {
         char *newfilename = NULL, *newfolder = NULL;
 
         char buffer[256];
-        strncpy(buffer, hm->uri.ptr, MIN((int)hm->uri.len, 255));
+        strncpy(buffer, hm->uri.buf, MIN((int)hm->uri.len, 255));
         buffer[MIN((int)hm->uri.len, 255)] = 0;
         char *path = buffer + 14;
 
@@ -591,9 +683,29 @@ fn(struct mg_connection *c, int ev, void *ev_data, void *fn_data)
 /* for debugging only
   else if (ev == MG_EV_CLOSE)
   {
-    printf("MG_EV_CLOSE connection label = %c (%d)\n", c->label[0], c->label[0]);
+    printf("MG_EV_CLOSE connection label = %c (%d)\n", c->data[0], c->data[0]);
   }
 */
+}
+
+/*
+ * Since mongoose 7.14 c->pfn_data marks "response in progress": while it is
+ * set, mongoose does not parse the next request on a keep-alive connection.
+ * Only mongoose's own reply functions clear it, but several handlers write
+ * their response by hand (mg_printf/mg_send, e.g. file/get, show-preview,
+ * 401). Every handler completes its response synchronously, so mark it done
+ * here - except for the capture-movie stream ('M'), which keeps the
+ * connection. Without this the browser's keep-alive connections hang.
+ */
+static void
+fn(struct mg_connection *c, int ev, void *ev_data)
+{
+  handle_event(c, ev, ev_data);
+
+  if (ev == MG_EV_HTTP_MSG && c->data[0] != 'M')
+  {
+    c->pfn_data = NULL;
+  }
 }
 
 #ifdef _WIN32
@@ -637,7 +749,7 @@ static void get_cfgname(char *cfgname)
 static void webcfg_print_config(FILE *out)
 {
   char cfgbuffer[256];
-  mg_base64_encode((const unsigned char *)webcfg.auth_password, strlen(webcfg.auth_password), cfgbuffer);
+  mg_base64_encode((const unsigned char *)webcfg.auth_password, strlen(webcfg.auth_password), cfgbuffer, sizeof(cfgbuffer));
   fprintf(out, CFG_SERVER_URL "%s\n", webcfg.server_url);
   fprintf(out, CFG_AUTH_ENABLED "%s\n", webcfg.auth_enabled ? "true" : "false");
   fprintf(out, CFG_AUTH_USER "%s\n", webcfg.auth_user);
@@ -703,7 +815,7 @@ static void webcfg_read_config()
     if (strncmp(CFG_AUTH_PASSWORD, line, ISIZEOF(CFG_AUTH_PASSWORD)) == 0)
     {
       strcpy(cfgbuffer, line + ISIZEOF(CFG_AUTH_PASSWORD));
-      mg_base64_decode( cfgbuffer, strlen(cfgbuffer), webcfg.auth_password);
+      mg_base64_decode( cfgbuffer, strlen(cfgbuffer), webcfg.auth_password, sizeof(webcfg.auth_password));
       continue;
     }
 
@@ -743,7 +855,7 @@ int webapi_server(GPParams *params)
   printf("\nStarting GPhoto2 " VERSION " - WebAPI server " WEBAPI_SERVER_VERSION " - %s\n", webcfg.server_url);
   webcfg_write_config();
 
-  mg_log_set("2");
+  mg_log_set(MG_LL_INFO);
   mg_mgr_init(&mgr);
   mg_http_listen(&mgr, webcfg.server_url, fn, NULL);
 
