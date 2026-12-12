@@ -13,7 +13,7 @@ Current versions: WebAPI server 1.2.0, gphoto2 2.5.32.1, mongoose 7.24
 Canon EOS 550D.
 
 A browser front end is available as
-[gphoto2-web-app](https://github.com/thorsten-l/gphoto2-web-app).
+[gphoto2-webapp](https://github.com/thorsten-l/gphoto2-webapp).
 
 Changes: [CHANGELOG_WEBAPI_SERVER.md](CHANGELOG_WEBAPI_SERVER.md).
 How the server works inside: [DEVELOPMENT_WEBAPI_SERVER.md](DEVELOPMENT_WEBAPI_SERVER.md).
@@ -59,7 +59,7 @@ keep the images on the camera after capturing
 | `--auth-disabled` | no authentication (default) |
 | `--auth-user=USER` | user name for basic authentication |
 | `--auth-password=PASSWORD` | password for basic authentication |
-| `--html-root=DIR` | serve static files (e.g. the gphoto2-web-app) from `DIR` for all non-API paths |
+| `--html-root=DIR` | serve static files (e.g. the gphoto2-webapp) from `DIR` for all non-API paths |
 
 All other gphoto2 options (e.g. `--camera`, `--port`, `--debug`) work as usual.
 
