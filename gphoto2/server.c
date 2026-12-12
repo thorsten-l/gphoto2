@@ -37,6 +37,7 @@
 #include "version.h"
 
 #include <ctype.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -130,8 +131,8 @@ static const char *content_type_text_html = "Content-Type: text/html\r\n";
 #define MG_HTTP_CHUNK_START mg_printf(c, http_chunked_header)
 #define MG_HTTP_CHUNK_END mg_http_printf_chunk(c, "")
 
-/* the server is blocked during a bulb exposure and browsers give up on
- * requests without any response after ~5 minutes */
+/* browsers may give up on a request whose response body stays incomplete
+ * for ~5 minutes */
 #define BULB_MAX_SECONDS 240
 
 
@@ -143,6 +144,30 @@ http_200(struct mg_connection *c, int ret)
   MG_HTTP_CHUNK_END;
 }
 
+
+/*
+ * A long running job (bulb exposure, waiting for the files of a capture) or
+ * an open shutter (full press) blocks the camera for other captures:
+ * answer 409 with GP_ERROR_CAMERA_BUSY.
+ */
+static int
+camera_busy(struct mg_connection *c, int shutter_open_too)
+{
+  const char *why = NULL;
+
+  if (job_active())
+    why = "another capture is running";
+  else if (shutter_open_too && shutter_get_state() == SHUTTER_STATE_FULL)
+    why = "the shutter is pressed (full press), release it first";
+
+  if (why == NULL)
+    return FALSE;
+
+  mg_http_reply(c, 409, content_type_application_json,
+                "{\"images\":[],\"error_message\":\"camera busy: %s\",\"return_code\":%d}\n",
+                why, GP_ERROR_CAMERA_BUSY);
+  return TRUE;
+}
 
 static int
 server_http_version(struct mg_connection *c)
@@ -220,24 +245,27 @@ static int
 show_preview(struct mg_connection *c)
 {
   CameraFile *file;
-  char *data;
-  unsigned long int size;
+  const char *data = NULL;
+  unsigned long int size = 0;
+  int ret;
 
   CR(gp_file_new(&file));
-  CR(gp_camera_capture_preview(p->camera, file, p->context));
-  CR(gp_file_get_data_and_size(file, (const char **)&data, &size));
+  ret = gp_camera_capture_preview(p->camera, file, p->context);
+  if (ret == GP_OK)
+    ret = gp_file_get_data_and_size(file, &data, &size);
 
-  const char *http_header = "HTTP/1.1 200 OK\r\n"
-                            "Access-Control-Allow-Origin: *\r\n"
-                            "Content-Length: %lu\r\n"
-                            "Content-Type: image/jpeg\r\n\r\n";
+  if (ret == GP_OK)
+  {
+    mg_printf(c, "HTTP/1.1 200 OK\r\n"
+                 "Access-Control-Allow-Origin: *\r\n"
+                 "Content-Length: %lu\r\n"
+                 "Content-Type: image/jpeg\r\n\r\n",
+              size);
+    mg_send(c, data, size);
+  }
 
-  mg_printf(c, http_header, size);
-  mg_send(c, data, size);
-
-  free(data);
-
-  return GP_OK;
+  gp_file_unref(file); /* the data belongs to the file */
+  return ret;
 }
 
 /*
@@ -255,11 +283,30 @@ show_preview(struct mg_connection *c)
 #define MOVIE_BOUNDARY "gphoto2webapi"
 /* do not queue more than this per connection (slow client: skip frames) */
 #define MOVIE_MAX_QUEUED (512 * 1024)
+/* close the streams after this many failed frames in a row (~5 s) */
+#define MOVIE_MAX_ERRORS 25
 
-/* returns the number of open stream connections, -1 on a camera error */
+static void close_movie_streams(struct mg_mgr *mgr, struct mg_connection *except, int *closed)
+{
+  struct mg_connection *s;
+
+  for (s = mgr->conns; s != NULL; s = s->next)
+  {
+    if (s != except && s->data[0] == 'M' && !s->is_closing && !s->is_draining)
+    {
+      s->is_draining = 1; /* no more frames, close after sending */
+      if (closed != NULL)
+        (*closed)++;
+    }
+  }
+}
+
+/* returns the number of served stream connections, -1 on a camera error,
+ * 0 while paused (job running or shutter open: no live view possible) */
 static int stream_movie_frames(struct mg_mgr *mgr)
 {
   static CameraFile *file = NULL;
+  static int errors = 0;
   struct mg_connection *c;
   const char *data = NULL;
   unsigned long int size = 0;
@@ -278,13 +325,26 @@ static int stream_movie_frames(struct mg_mgr *mgr)
   if (ready == 0)
     return streams;
 
+  if (job_active() || shutter_get_state() == SHUTTER_STATE_FULL)
+    return 0;
+
   if (file == NULL && gp_file_new(&file) != GP_OK)
     return -1;
 
   if (gp_camera_capture_preview(p->camera, file, p->context) != GP_OK ||
       gp_file_get_data_and_size(file, &data, &size) != GP_OK ||
       data == NULL || size == 0)
+  {
+    if (++errors >= MOVIE_MAX_ERRORS)
+    {
+      puts("capture-movie: no live view frames, closing the streams");
+      fflush(stdout);
+      close_movie_streams(mgr, NULL, NULL);
+      errors = 0;
+    }
     return -1;
+  }
+  errors = 0;
 
   for (c = mgr->conns; c != NULL; c = c->next)
   {
@@ -361,21 +421,27 @@ handle_event(struct mg_connection *c, int ev, void *ev_data)
         if (timeout_ms > 60000)
           timeout_ms = 60000;
       }
-      MG_HTTP_CHUNK_START;
-      mg_http_printf_chunk(c, "{ \"images\":[");
-      mg_http_printf_chunk(c, "],\"return_code\":%d}\n", trigger_capture_wait(c, timeout_ms));
-      MG_HTTP_CHUNK_END;
+      if (!camera_busy(c, TRUE))
+        job_start_trigger(c, timeout_ms); /* response is finished by job_step() */
     }
 
     else if (http_match_uri(hm, "/api/shutter/half-press"))
     {
-      http_200(c, shutter_half_press());
+      if (!camera_busy(c, FALSE))
+        http_200(c, shutter_half_press());
     }
 
-    /* /api/shutter/press: alias for full-press (server 0.0.16) */
+    /* /api/shutter/press: alias for full-press (server 0.0.16)
+     * optional ?max_seconds=<n>: automatic release after n seconds
+     * (default SHUTTER_MAX_HOLD_DEFAULT), in case the client is gone */
     else if (http_match_uri(hm, "/api/shutter/full-press") || http_match_uri(hm, "/api/shutter/press"))
     {
-      http_200(c, shutter_full_press());
+      char value[16];
+      long max_hold_s = 0;
+      if (mg_http_get_var(&hm->query, "max_seconds", value, sizeof(value)) > 0)
+        max_hold_s = atol(value);
+      if (!camera_busy(c, FALSE))
+        http_200(c, shutter_full_press(max_hold_s));
     }
 
     else if (http_match_uri(hm, "/api/shutter/state"))
@@ -388,15 +454,8 @@ handle_event(struct mg_connection *c, int ev, void *ev_data)
 
     else if (http_match_uri(hm, "/api/shutter/release"))
     {
-      static const char *names[] = {"released", "half", "full"};
-      long held_ms;
-      int ret, state;
-      MG_HTTP_CHUNK_START;
-      mg_http_printf_chunk(c, "{ \"images\":[");
-      ret = shutter_release(c, &held_ms, &state);
-      mg_http_printf_chunk(c, "],\"released_from\":\"%s\",\"held_ms\":%ld,\"return_code\":%d}\n",
-                           names[state], held_ms, ret);
-      MG_HTTP_CHUNK_END;
+      if (!camera_busy(c, FALSE))
+        job_start_release(c); /* after a full press the job collects the files */
     }
 
     else if (http_match_uri(hm, "/api/capture-bulb"))
@@ -413,6 +472,9 @@ handle_event(struct mg_connection *c, int ev, void *ev_data)
                       "{\"images\":[],\"error_message\":\"seconds must be 1..%d\",\"return_code\":%d}\n",
                       BULB_MAX_SECONDS, GP_ERROR_BAD_PARAMETERS);
       }
+      else if (camera_busy(c, TRUE))
+      {
+      }
       else if (!bulb_mode_active())
       {
         mg_http_reply(c, 409, content_type_application_json,
@@ -421,22 +483,15 @@ handle_event(struct mg_connection *c, int ev, void *ev_data)
       }
       else
       {
-        long open_delay_ms, exposure_ms;
-        int ret;
-        MG_HTTP_CHUNK_START;
-        mg_http_printf_chunk(c, "{ \"images\":[");
-        ret = capture_bulb(c, seconds, &open_delay_ms, &exposure_ms);
-        mg_http_printf_chunk(c, "],\"seconds\":%d,\"shutter_open_delay_ms\":%ld,\"exposure_ms\":%ld",
-                             seconds, open_delay_ms, exposure_ms);
-        if (ret == GP_ERROR_TIMEOUT)
-          mg_http_printf_chunk(c, ",\"error_message\":\"shutter did not open - autofocus failed?\"");
-        mg_http_printf_chunk(c, ",\"return_code\":%d}\n", ret);
-        MG_HTTP_CHUNK_END;
+        job_start_bulb(c, seconds); /* the exposure runs in the main loop */
       }
     }
 
     else if (http_match_uri(hm, "/api/show-preview"))
     {
+      if (camera_busy(c, TRUE))
+        return;
+
       int ret = show_preview(c);
 
       if (ret != GP_OK)
@@ -516,6 +571,8 @@ handle_event(struct mg_connection *c, int ev, void *ev_data)
 
     else if (http_match_uri(hm, "/api/capture-image"))
     {
+      if (camera_busy(c, TRUE))
+        return;
       MG_HTTP_CHUNK_START;
       mg_http_printf_chunk(c, "{ \"images\":[");
       mg_http_printf_chunk(c, "],\"return_code\":%d}\n", capture_generic(c, GP_CAPTURE_IMAGE, NULL, 0));
@@ -524,6 +581,8 @@ handle_event(struct mg_connection *c, int ev, void *ev_data)
 
     else if (http_match_uri(hm, "/api/capture-image-download"))
     {
+      if (camera_busy(c, TRUE))
+        return;
       MG_HTTP_CHUNK_START;
       mg_http_printf_chunk(c, "{ \"images\":[");
       mg_http_printf_chunk(c, "],\"return_code\":%d}\n", capture_generic(c, GP_CAPTURE_IMAGE, NULL, 1));
@@ -534,18 +593,9 @@ handle_event(struct mg_connection *c, int ev, void *ev_data)
     {
       /* end all capture-movie streams and the live view (mirror down);
        * the next capture-movie / show-preview starts the live view again */
-      struct mg_connection *s;
       int closed = 0, ret;
 
-      for (s = c->mgr->conns; s != NULL; s = s->next)
-      {
-        if (s != c && s->data[0] == 'M' && !s->is_closing && !s->is_draining)
-        {
-          s->is_draining = 1; /* no more frames, close after sending */
-          closed++;
-        }
-      }
-
+      close_movie_streams(c->mgr, c, &closed);
       ret = set_config_action(p, "viewfinder", "0");
 
       MG_HTTP_CHUNK_START;
@@ -578,6 +628,10 @@ handle_event(struct mg_connection *c, int ev, void *ev_data)
           mg_http_reply(c, 404, content_type_application_json, "{ \"error\":\"file not found\",\"return_code\":-1}\n");
         }
       }
+      else
+      {
+        mg_http_reply(c, 404, content_type_application_json, "{ \"error\":\"file not found\",\"return_code\":-1}\n");
+      }
     }
 
     else if (http_match_uri(hm, "/api/file/download/#"))
@@ -592,6 +646,10 @@ handle_event(struct mg_connection *c, int ev, void *ev_data)
         {
           mg_http_reply(c, 404, content_type_application_json, "{ \"error\":\"file not found\",\"return_code\":-1}\n");
         }
+      }
+      else
+      {
+        mg_http_reply(c, 404, content_type_application_json, "{ \"error\":\"file not found\",\"return_code\":-1}\n");
       }
     }
 
@@ -625,21 +683,20 @@ handle_event(struct mg_connection *c, int ev, void *ev_data)
           mg_http_printf_chunk(c, "{ \"return_code\": -1 }\n");
         }
         MG_HTTP_CHUNK_END;
-
-        MG_HTTP_CHUNK_START;
-        mg_http_printf_chunk(c, "{");
-        mg_http_printf_chunk(c, "\"return_code\":%d}\n", 0);
-        MG_HTTP_CHUNK_END;
+      }
+      else
+      {
+        mg_http_reply(c, 404, content_type_application_json, "{ \"error\":\"file not found\",\"return_code\":-1}\n");
       }
     }
 
     else if (http_match_uri(hm, "/api/file/list/#"))
     {
-      if (hm->uri.len >= 16)
+      if (hm->uri.len >= 15) /* "/api/file/list/" = root folder */
       {
-        char buffer[256];
-        strncpy(buffer, hm->uri.buf, MIN((int)hm->uri.len, 255));
-        buffer[MIN((int)hm->uri.len, 255)] = 0;
+        char buffer[256]; /* room for the '/' appended below */
+        strncpy(buffer, hm->uri.buf, MIN((int)hm->uri.len, 254));
+        buffer[MIN((int)hm->uri.len, 254)] = 0;
         char *path = buffer + 14;
         char *lastChar = path + strlen(path) - 1;
 
@@ -652,6 +709,10 @@ handle_event(struct mg_connection *c, int ev, void *ev_data)
         mg_http_printf_chunk(c, "{");
         mg_http_printf_chunk(c, "\"return_code\":%d}\n", list_files(c, path));
         MG_HTTP_CHUNK_END;
+      }
+      else
+      {
+        mg_http_reply(c, 404, content_type_application_json, "{ \"error\":\"file not found\",\"return_code\":-1}\n");
       }
     }
 
@@ -687,6 +748,10 @@ handle_event(struct mg_connection *c, int ev, void *ev_data)
           mg_http_reply(c, 404, content_type_application_json, "{ \"error\":\"file not found\",\"return_code\":-1}\n");
         }
       }
+      else
+      {
+        mg_http_reply(c, 404, content_type_application_json, "{ \"error\":\"file not found\",\"return_code\":-1}\n");
+      }
     }
 #endif
 
@@ -717,14 +782,16 @@ handle_event(struct mg_connection *c, int ev, void *ev_data)
  * their response by hand (mg_printf/mg_send, e.g. file/get, show-preview,
  * 401). Every handler completes its response synchronously, so mark it done
  * here - except for the capture-movie stream ('M'), which keeps the
- * connection. Without this the browser's keep-alive connections hang.
+ * connection, and the response of a job ('J', see job_step()). Without this the browser's keep-alive connections hang.
  */
 static void
 fn(struct mg_connection *c, int ev, void *ev_data)
 {
   handle_event(c, ev, ev_data);
 
-  if (ev == MG_EV_HTTP_MSG && c->data[0] != 'M')
+  /* 'M': capture-movie stream, 'J': response of a running job
+   * (finished by job_step() - its last chunk clears pfn_data) */
+  if (ev == MG_EV_HTTP_MSG && c->data[0] != 'M' && c->data[0] != 'J')
   {
     c->pfn_data = NULL;
   }
@@ -863,6 +930,19 @@ void webapi_server_initialize()
   webcfg_read_config();
 }
 
+/* SIGINT/SIGTERM: stop the server loop, release the shutter and close the
+ * camera cleanly (gphoto2's own handler only sets glob_cancel, which the
+ * server loop never sees and which cancels the next camera operation).
+ * A second signal terminates at once (default action). */
+static volatile sig_atomic_t server_signal = 0;
+
+static void
+server_stop_signal(int sig)
+{
+  server_signal = sig;
+  signal(sig, SIG_DFL);
+}
+
 int webapi_server(GPParams *params)
 {
   struct mg_mgr mgr;
@@ -879,20 +959,36 @@ int webapi_server(GPParams *params)
 
   mg_log_set(MG_LL_INFO);
   mg_mgr_init(&mgr);
-  mg_http_listen(&mgr, webcfg.server_url, fn, NULL);
+  if (mg_http_listen(&mgr, webcfg.server_url, fn, NULL) == NULL)
+  {
+    fprintf(stderr, "ERROR: Can not listen on %s (address in use?)\n", webcfg.server_url);
+    mg_mgr_free(&mgr);
+    return GP_ERROR;
+  }
+
+  signal(SIGINT, server_stop_signal);
+  signal(SIGTERM, server_stop_signal);
 
   int streams = 0;
   do
   {
-    /* poll quickly while a capture-movie stream is open (a live view frame
-     * takes ~30 ms anyway), slow down after a camera error */
-    mg_mgr_poll(&mgr, streams > 0 ? 1 : (streams < 0 ? 200 : 1000));
+    /* a job does its own waiting (max. 50 ms per step); poll quickly while a
+     * capture-movie stream is open (a live view frame takes ~30 ms anyway),
+     * slow down after a camera error */
+    mg_mgr_poll(&mgr, job_active() ? 0 : (streams > 0 ? 1 : (streams < 0 ? 200 : 1000)));
+    job_step();
     streams = stream_movie_frames(&mgr);
-  } while (webcfg.server_done == FALSE);
+  } while (webcfg.server_done == FALSE && server_signal == 0);
 
-  mg_mgr_poll(&mgr, 1000);
+  if (server_signal != 0)
+    printf("Signal %d received, stopping.\n", (int)server_signal);
+
+  job_shutdown(); /* end a running job, release the shutter */
+
+  mg_mgr_poll(&mgr, 100);
   mg_mgr_free(&mgr);
 
   puts("WebAPI server stopped.");
+  fflush(stdout);
   return GP_OK;
 }

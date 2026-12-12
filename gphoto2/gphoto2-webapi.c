@@ -787,6 +787,9 @@ int save_file_to_file(struct mg_connection *c, Camera *camera, GPContext *contex
     CR(gp_file_get_data_and_size(file, &data, &size));
 
     mg_send(c, data, size);
+    /* fd/handler based files: the data belongs to the caller */
+    if (tmpfilename)
+      free((char *)data);
 
     if (ps && ps->fd)
       close(ps->fd);
@@ -836,53 +839,71 @@ void dissolve_filename(
 #endif
 }
 
+/*
+ * file/get, file/download: read the file into memory and send it.
+ * The HTTP header is sent only after the file was read, so an error can
+ * still be answered with a 404 (the caller does that).
+ */
 int get_file_http_common(struct mg_connection *c, const char *path, CameraFileType type, uint8_t download)
 {
-  gp_log(GP_LOG_DEBUG, "gphoto2-webapi", "Getting '%s'...", path);
+  CameraFile *file = NULL;
+  CameraFileInfo info;
+  const char *data = NULL, *folder, *name, *mimetype;
+  unsigned long int size = 0;
+  char *buffer, *lr;
+  int ret = GP_ERROR_BAD_PARAMETERS;
 
+  gp_log(GP_LOG_DEBUG, "gphoto2-webapi", "Getting '%s'...", path);
   gp_params.download_type = type;
 
-  int ret = -1;
-  char *buffer;
-  char *newfolder, *newfilename;
-
   buffer = strdup(path);
-  char *lr = strrchr(buffer, '/');
-  if (lr != NULL)
+  if (buffer == NULL)
+    return GP_ERROR_NO_MEMORY;
+
+  lr = strrchr(buffer, '/');
+  if (lr != NULL && lr[1] != 0)
   {
     *lr = 0;
-    newfolder = buffer;
-    newfilename = lr + 1;
+    folder = (buffer[0] != 0) ? buffer : "/";
+    name = lr + 1;
 
-    if (strlen(newfilename) > 0)
+    ret = gp_camera_file_get_info(gp_params.camera, folder, name, &info, gp_params.context);
+    if (ret == GP_OK)
+      ret = gp_file_new(&file);
+    if (ret == GP_OK)
+      ret = gp_camera_file_get(gp_params.camera, folder, name, type, file, gp_params.context);
+    if (ret == GP_OK)
+      ret = gp_file_get_data_and_size(file, &data, &size);
+
+    if (ret == GP_OK)
     {
-      CameraFileInfo info;
-      CR(gp_camera_file_get_info(gp_params.camera, newfolder, newfilename, &info, gp_params.context));
-
-      if ( download == TRUE )
+      if (download == TRUE)
       {
-        const char *http_header = "HTTP/1.1 200 OK\r\n"
-                                "Access-Control-Allow-Origin: *\r\n"
-                                "Content-Type: application/octet-stream\r\n"
-                                "Content-Disposition: attachment; filename=%s\r\n"
-                                "Content-Length: %ld\r\n\r\n";
-
-        mg_printf(c, http_header, newfilename, info.file.size);
+        mg_printf(c, "HTTP/1.1 200 OK\r\n"
+                     "Access-Control-Allow-Origin: *\r\n"
+                     "Content-Type: application/octet-stream\r\n"
+                     "Content-Disposition: attachment; filename=%s\r\n"
+                     "Content-Length: %lu\r\n\r\n",
+                  name, size);
       }
       else
       {
-        const char *http_header = "HTTP/1.1 200 OK\r\n"
-                                "Access-Control-Allow-Origin: *\r\n"
-                                "Content-Type: %s\r\n"
-                                "Content-Length: %ld\r\n\r\n";
-
-        mg_printf(c, http_header, info.file.type, info.file.size);
+        mimetype = ((info.file.fields & GP_FILE_INFO_TYPE) && info.file.type[0] != 0)
+                       ? info.file.type
+                       : "application/octet-stream";
+        mg_printf(c, "HTTP/1.1 200 OK\r\n"
+                     "Access-Control-Allow-Origin: *\r\n"
+                     "Content-Type: %s\r\n"
+                     "Content-Length: %lu\r\n\r\n",
+                  mimetype, size);
       }
-
-      ret = save_file_to_file(c, gp_params.camera, gp_params.context, gp_params.flags,
-                              newfolder, newfilename, type, TRUE);
+      mg_send(c, data, size);
     }
+
+    if (file != NULL)
+      gp_file_unref(file); /* memory file: also frees data */
   }
+
   free(buffer);
   return ret;
 }
@@ -1145,22 +1166,54 @@ timeval_add_ms(struct timeval *tv, long ms)
   }
 }
 
+static long
+ms_since(const struct timeval *start)
+{
+  return -timediff_now((struct timeval *)start);
+}
+
 /*
- * Wait for the files of a capture that was started asynchronously.
+ * Drop camera events that are still queued from earlier actions (a photo
+ * taken at the camera body, late files of an earlier capture, ...), so the
+ * next capture does not report old files. Nobody reads the event queue
+ * while the server is idle.
+ */
+static void
+drain_stale_events(void)
+{
+  int i;
+
+  for (i = 0; i < 100; i++)
+  {
+    CameraEventType evtype = GP_EVENT_UNKNOWN;
+    void *data = NULL;
+
+    if (gp_camera_wait_for_event(gp_params.camera, 1, &evtype, &data, gp_params.context) != GP_OK)
+      break;
+    free(data); /* NULL for TIMEOUT and CAPTURE_COMPLETE */
+    if (evtype == GP_EVENT_TIMEOUT)
+      break;
+  }
+}
+
+/*
+ * Wait for the files of a capture (synchronous, used by capture_generic).
  *
  * The new files are announced as GP_EVENT_FILE_ADDED (RAW+JPEG = two
- * events). Collect them until no event arrived for TRIGGER_IDLE_MS after
- * the last file, or until timeout_ms has passed. Prints the elements of an
- * "images" JSON array (same format as capture_generic).
+ * events). Collect them until no file arrived for TRIGGER_IDLE_MS (counted
+ * from the start, if files were reported before) or until timeout_ms has
+ * passed. Prints the elements of an "images" JSON array.
  */
 static int
-collect_captured_files(struct mg_connection *c, long timeout_ms, int *filenumber)
+collect_captured_files(struct mg_connection *c, long timeout_ms, int *filenumber, int download)
 {
-  struct timeval deadline, idle_deadline = {0, 0};
+  struct timeval deadline, idle_deadline;
   int result;
 
   gettimeofday(&deadline, NULL);
+  idle_deadline = deadline;
   timeval_add_ms(&deadline, timeout_ms);
+  timeval_add_ms(&idle_deadline, TRIGGER_IDLE_MS);
 
   for (;;)
   {
@@ -1183,37 +1236,20 @@ collect_captured_files(struct mg_connection *c, long timeout_ms, int *filenumber
 
     if (evtype == GP_EVENT_FILE_ADDED)
     {
-      result = save_captured_file(c, (CameraFilePath *)data, 0, (*filenumber)++);
+      result = save_captured_file(c, (CameraFilePath *)data, download, (*filenumber)++);
       free(data);
       if (result != GP_OK)
         return result;
       gettimeofday(&idle_deadline, NULL);
       timeval_add_ms(&idle_deadline, TRIGGER_IDLE_MS);
     }
-    else if (evtype == GP_EVENT_TIMEOUT)
-    {
-      if (*filenumber > 0)
-        break;
-    }
-    else if (evtype != GP_EVENT_CAPTURE_COMPLETE)
+    else if (evtype != GP_EVENT_TIMEOUT && evtype != GP_EVENT_CAPTURE_COMPLETE)
     {
       free(data);
     }
   }
 
   return GP_OK;
-}
-
-/*
- * Trigger a capture and report the resulting files.
- * gp_camera_trigger_capture() returns immediately, so wait for the files.
- */
-int trigger_capture_wait(struct mg_connection *c, long timeout_ms)
-{
-  int filenumber = 0;
-
-  CR(gp_camera_trigger_capture(gp_params.camera, gp_params.context));
-  return collect_captured_files(c, timeout_ms, &filenumber);
 }
 
 /* libgphoto2 compares config values with its own (translated) strings */
@@ -1264,21 +1300,17 @@ set_remote_release(const char *value)
   return ret;
 }
 
-static long
-ms_since(const struct timeval *start)
-{
-  return -timediff_now(start);
-}
-
 /*
  * Manual shutter control (Canon EOS remote release), like the shutter
  * button: half press (autofocus/metering), full press (with AF; opens the
  * shutter, e.g. for bulb exposures of any length), release.
- * After a full press the release reports the new files like
- * trigger_capture_wait(); after only a half press there are no files.
+ * After a full press the release (job_start_release) reports the new files.
+ * A full press is released automatically after shutter_max_hold_ms (the
+ * client may be gone) and when the server stops.
  */
 static struct timeval shutter_pressed_at;
 static int shutter_state = SHUTTER_STATE_RELEASED;
+static long shutter_max_hold_ms = SHUTTER_MAX_HOLD_DEFAULT * 1000L;
 
 /* can be repeated: an already half pressed shutter is released half and
  * pressed again, so the camera focuses again */
@@ -1288,17 +1320,28 @@ int shutter_half_press(void)
     return GP_ERROR_CAMERA_BUSY; /* shutter is open, release first */
 
   if (shutter_state == SHUTTER_STATE_HALF)
+  {
     CR(set_remote_release("Release Half"));
+  }
+  else
+  {
+    drain_stale_events();
+  }
 
   CR(set_remote_release("Press Half AF"));
   shutter_state = SHUTTER_STATE_HALF;
   return GP_OK;
 }
 
-int shutter_full_press(void)
+/* max_hold_s: automatic release after this time (<= 0: default) */
+int shutter_full_press(long max_hold_s)
 {
+  if (shutter_state == SHUTTER_STATE_RELEASED)
+    drain_stale_events();
+
   CR(set_remote_release("Press Full AF"));
   gettimeofday(&shutter_pressed_at, NULL);
+  shutter_max_hold_ms = (max_hold_s > 0 ? max_hold_s : SHUTTER_MAX_HOLD_DEFAULT) * 1000L;
   shutter_state = SHUTTER_STATE_FULL;
   return GP_OK;
 }
@@ -1308,33 +1351,167 @@ int shutter_get_state(void)
   return shutter_state;
 }
 
-/* held_ms: time between full press and release command (-1 if not fully
- * pressed via the API); state: shutter state before the release */
-int shutter_release(struct mg_connection *c, long *held_ms, int *state)
-{
-  int filenumber = 0;
+/*
+ * Jobs: long running camera actions (trigger-capture, shutter/release,
+ * capture-bulb) run step by step in the server main loop (job_step), so the
+ * server answers other requests meanwhile (shutter/state, config, file, ...).
+ * The HTTP response is a chunked JSON response: the header and the start
+ * are sent at once, the files while they arrive, the rest at the end.
+ * Only one job at a time (job_active()); if the client closes the
+ * connection, the job still runs to the end (e.g. to release the shutter)
+ * and its output goes to job_sink.
+ */
+#define JOB_NONE    0
+#define JOB_TRIGGER 1
+#define JOB_RELEASE 2
+#define JOB_BULB    3
 
-  *state = shutter_state;
-  *held_ms = (shutter_state == SHUTTER_STATE_FULL) ? ms_since(&shutter_pressed_at) : -1;
-  shutter_state = SHUTTER_STATE_RELEASED;
+#define JOB_PHASE_BULB_OPEN   0 /* pressed, waiting for the shutter to open */
+#define JOB_PHASE_BULB_EXPOSE 1 /* shutter open */
+#define JOB_PHASE_COLLECT     2 /* waiting for the new files */
 
-  CR(set_remote_release("Release"));
-
-  if (*state == SHUTTER_STATE_HALF)
-    return GP_OK; /* only focused, no image */
-
-  return collect_captured_files(c, 30000L, &filenumber);
-}
+/* max. time a job step waits for camera events (= max. delay of requests) */
+#define JOB_STEP_MS 50
 
 /* max. time between "press" and the opening of the shutter (autofocus) */
 #define BULB_OPEN_TIMEOUT_MS 15000
 /* fallback, if the camera does not report the last counter in time */
 #define BULB_RELEASE_SLACK_MS 250
+/* the last part of an exposure blocks the server: a request handled then
+ * would delay the release and lengthen the exposure */
+#define BULB_EXCLUSIVE_MS 1500
+
+static const char *job_http_header = "HTTP/1.1 200 OK\r\n"
+                                     "Access-Control-Allow-Origin: *\r\n"
+                                     "Content-Type: application/json\r\n"
+                                     "Transfer-Encoding: chunked\r\n\r\n";
+
+static struct
+{
+  int kind, phase, result, filenumber;
+  unsigned long conn_id;              /* 0: no client (auto release) */
+  struct timeval started;             /* bulb: time of the press command */
+  struct timeval deadline, idle_deadline;
+  int seconds;                        /* bulb */
+  long open_ms, exposure_ms;          /* bulb, -1 = unknown */
+  int released_from;                  /* release */
+  long held_ms;                       /* release */
+} job;
+
+static struct mg_connection job_sink; /* output of a job without client */
+static struct mg_mgr *job_mgr = NULL;
+
+int job_active(void)
+{
+  return job.kind != JOB_NONE;
+}
+
+static struct mg_connection *
+job_conn(void)
+{
+  struct mg_connection *c;
+
+  if (job.conn_id != 0 && job_mgr != NULL)
+    for (c = job_mgr->conns; c != NULL; c = c->next)
+      if (c->id == job.conn_id && !c->is_closing)
+        return c;
+  return &job_sink;
+}
+
+static void
+job_begin(struct mg_connection *c, int kind)
+{
+  memset(&job, 0, sizeof(job));
+  job.kind = kind;
+  job.result = GP_OK;
+  job.open_ms = job.exposure_ms = job.held_ms = -1;
+  gettimeofday(&job.started, NULL);
+
+  if (c != NULL)
+  {
+    job_mgr = c->mgr;
+    job.conn_id = c->id;
+    c->data[0] = 'J'; /* response in progress, see fn() in server.c */
+  }
+  c = job_conn();
+  mg_printf(c, "%s", job_http_header);
+  JSON_PRINTF(c, "{ \"images\":[");
+}
+
+static void
+job_finish(void)
+{
+  static const char *names[] = {"released", "half", "full"};
+  struct mg_connection *c = job_conn();
+
+  switch (job.kind)
+  {
+  case JOB_RELEASE:
+    JSON_PRINTF(c, "],\"released_from\":\"%s\",\"held_ms\":%ld,\"return_code\":%d}\n",
+                names[job.released_from], job.held_ms, job.result);
+    break;
+  case JOB_BULB:
+    JSON_PRINTF(c, "],\"seconds\":%d,\"shutter_open_delay_ms\":%ld,\"exposure_ms\":%ld",
+                job.seconds, job.open_ms, job.exposure_ms);
+    if (job.result == GP_ERROR_TIMEOUT && job.open_ms < 0)
+      JSON_PRINTF(c, ",\"error_message\":\"shutter did not open - autofocus failed?\"");
+    JSON_PRINTF(c, ",\"return_code\":%d}\n", job.result);
+    break;
+  default:
+    JSON_PRINTF(c, "],\"return_code\":%d}\n", job.result);
+    break;
+  }
+  JSON_PRINTF(c, ""); /* last chunk: response done (clears c->pfn_data) */
+
+  c->data[0] = 0;
+  if (c == &job_sink)
+    mg_iobuf_free(&job_sink.send);
+  job.kind = JOB_NONE;
+}
+
+static void
+job_collect(long timeout_ms)
+{
+  job.phase = JOB_PHASE_COLLECT;
+  gettimeofday(&job.deadline, NULL);
+  timeval_add_ms(&job.deadline, timeout_ms);
+}
+
+/* trigger-capture: trigger, then report the new files */
+void job_start_trigger(struct mg_connection *c, long timeout_ms)
+{
+  job_begin(c, JOB_TRIGGER);
+  drain_stale_events();
+  job.result = gp_camera_trigger_capture(gp_params.camera, gp_params.context);
+  if (job.result != GP_OK)
+    job_finish();
+  else
+    job_collect(timeout_ms);
+}
+
+/* shutter/release: after a full press report the new files.
+ * c == NULL: automatic release (no client) */
+void job_start_release(struct mg_connection *c)
+{
+  int state = shutter_state;
+  long held_ms = (state == SHUTTER_STATE_FULL) ? ms_since(&shutter_pressed_at) : -1;
+
+  shutter_state = SHUTTER_STATE_RELEASED;
+  job_begin(c, JOB_RELEASE);
+  job.released_from = state;
+  job.held_ms = held_ms;
+
+  job.result = set_remote_release("Release");
+  if (job.result != GP_OK || state != SHUTTER_STATE_FULL)
+    job_finish(); /* only focused (or nothing pressed): no image */
+  else
+    job_collect(30000L);
+}
 
 /*
- * Long exposure (bulb) for Canon EOS bodies without the BulbStart command
- * (e.g. EOS 550D): press the remote release (with AF), keep it pressed and
- * release it after 'seconds'.
+ * capture-bulb: long exposure for Canon EOS bodies without the BulbStart
+ * command (e.g. EOS 550D): press the remote release (with AF), keep it
+ * pressed and release it after 'seconds'.
  *
  * The shutter opens only after the camera has focused, so the exposure time
  * is measured from the opening of the shutter, not from the press command:
@@ -1349,101 +1526,216 @@ int shutter_release(struct mg_connection *c, long *held_ms, int *state)
  * Then collect the files; with long exposure noise reduction the camera
  * needs about as long again before it writes them.
  * The caller has to make sure bulb_mode_active() is TRUE.
- *
- * open_delay_ms / exposure_ms: measured delay press -> shutter open and the
- * measured exposure time (-1 if unknown).
  */
-int capture_bulb(struct mg_connection *c, int seconds, long *open_delay_ms, long *exposure_ms)
+void job_start_bulb(struct mg_connection *c, int seconds)
 {
-  struct timeval pressed;
-  int result, release_result, filenumber = 0;
-  long open_ms = -1; /* shutter open, ms after press (-1 = not yet) */
-  long released_ms;
+  job_begin(c, JOB_BULB);
+  job.seconds = seconds;
+  job.phase = JOB_PHASE_BULB_OPEN;
+  drain_stale_events();
 
-  *open_delay_ms = -1;
-  *exposure_ms = -1;
+  job.result = set_remote_release("Press Full AF");
+  gettimeofday(&job.started, NULL);
+  if (job.result != GP_OK)
+    job_finish();
+}
 
-  CR(set_remote_release("Press Full AF"));
-  gettimeofday(&pressed, NULL);
+static void
+job_bulb_release(void)
+{
+  int release_result = set_remote_release("Release");
+  /* the shutter closes while the command is processed: take the time after it */
+  long released_ms = ms_since(&job.started);
 
-  result = GP_OK;
+  printf("bulb: %d s requested, shutter open %ld ms after press, released after %ld ms\n",
+         job.seconds, job.open_ms, released_ms - job.open_ms);
+  fflush(stdout);
+
+  if (job.open_ms >= 0)
+    job.exposure_ms = released_ms - job.open_ms;
+  if (job.result == GP_OK)
+    job.result = release_result;
+
+  if (job.result != GP_OK)
+    job_finish();
+  else
+    job_collect((job.seconds < 30 ? 30 : job.seconds) * 1000L + 10000L);
+}
+
+/* handle one event during the exposure; TRUE: counter reached 'seconds' */
+static int
+job_bulb_event(CameraEventType evtype, void *data)
+{
+  int counter_done = FALSE;
+
+  if (evtype == GP_EVENT_UNKNOWN && data != NULL)
+  {
+    unsigned int n;
+    if (sscanf((const char *)data, "BulbExposureTime %u", &n) == 1)
+    {
+      long estimate = ms_since(&job.started) - n * 1000L;
+      if (estimate < 0)
+        estimate = 0;
+      if (job.open_ms < 0 || estimate < job.open_ms)
+        job.open_ms = estimate;
+      job.phase = JOB_PHASE_BULB_EXPOSE;
+      counter_done = (n >= (unsigned int)job.seconds);
+    }
+  }
+  else if (evtype == GP_EVENT_FILE_ADDED)
+  {
+    int r = save_captured_file(job_conn(), (CameraFilePath *)data, 0, job.filenumber++);
+    if (r != GP_OK && job.result == GP_OK)
+      job.result = r;
+  }
+  free(data);
+  return counter_done;
+}
+
+static void
+job_step_bulb(void)
+{
   for (;;)
   {
     CameraEventType evtype = GP_EVENT_UNKNOWN;
     void *data = NULL;
-    long now_ms = ms_since(&pressed);
+    long now_ms = ms_since(&job.started);
     long waittime;
+    int exclusive = FALSE;
 
-    if (open_ms < 0)
+    if (job.phase == JOB_PHASE_BULB_OPEN)
     {
       if (now_ms >= BULB_OPEN_TIMEOUT_MS)
       {
-        result = GP_ERROR_TIMEOUT; /* shutter did not open (no focus?) */
-        break;
+        job.result = GP_ERROR_TIMEOUT; /* shutter did not open (no focus?) */
+        job_bulb_release();
+        return;
       }
-      waittime = 200;
+      waittime = JOB_STEP_MS;
     }
     else
     {
-      waittime = open_ms + seconds * 1000L + BULB_RELEASE_SLACK_MS - now_ms;
+      waittime = job.open_ms + job.seconds * 1000L + BULB_RELEASE_SLACK_MS - now_ms;
       if (waittime <= 0)
-        break;
-      if (waittime > 200)
-        waittime = 200;
-    }
-
-    result = gp_camera_wait_for_event(gp_params.camera, waittime, &evtype, &data, gp_params.context);
-    if (result != GP_OK)
-      break;
-
-    if (evtype == GP_EVENT_UNKNOWN && data != NULL)
-    {
-      unsigned int n;
-      int counter_done = FALSE;
-      if (sscanf((const char *)data, "BulbExposureTime %u", &n) == 1)
       {
-        long estimate = ms_since(&pressed) - n * 1000L;
-        if (estimate < 0)
-          estimate = 0;
-        if (open_ms < 0 || estimate < open_ms)
-          open_ms = estimate;
-        counter_done = (n >= (unsigned int)seconds);
+        job_bulb_release();
+        return;
       }
-      free(data);
-      if (counter_done)
-        break;
+      exclusive = (waittime <= BULB_EXCLUSIVE_MS);
+      if (waittime > JOB_STEP_MS)
+        waittime = JOB_STEP_MS;
     }
-    else if (evtype == GP_EVENT_FILE_ADDED)
+
+    if (gp_camera_wait_for_event(gp_params.camera, waittime, &evtype, &data, gp_params.context) != GP_OK)
     {
-      result = save_captured_file(c, (CameraFilePath *)data, 0, filenumber++);
-      free(data);
-      if (result != GP_OK)
-        break;
+      job.result = GP_ERROR;
+      job_bulb_release();
+      return;
     }
-    else if (evtype != GP_EVENT_TIMEOUT && evtype != GP_EVENT_CAPTURE_COMPLETE)
+
+    if (job_bulb_event(evtype, data) || job.result != GP_OK)
     {
-      free(data);
+      job_bulb_release();
+      return;
     }
+
+    /* outside the last part give the main loop a chance to handle requests */
+    if (!exclusive)
+      return;
   }
+}
 
-  /* always release the shutter, even after an error.
-   * The shutter closes while the command is processed: take the time after it. */
-  release_result = set_remote_release("Release");
-  released_ms = ms_since(&pressed);
-  printf("bulb: %d s requested, shutter open %ld ms after press, released after %ld ms\n",
-         seconds, open_ms, released_ms - open_ms);
-  fflush(stdout);
+static void
+job_step_collect(void)
+{
+  CameraEventType evtype = GP_EVENT_UNKNOWN;
+  void *data = NULL;
+  long waittime = timediff_now(&job.deadline);
+  int r;
 
-  if (open_ms >= 0)
+  if (job.filenumber > 0)
   {
-    *open_delay_ms = open_ms;
-    *exposure_ms = released_ms - open_ms;
+    long idle = timediff_now(&job.idle_deadline);
+    if (idle < waittime)
+      waittime = idle;
+  }
+  if (waittime <= 0)
+  {
+    job_finish();
+    return;
+  }
+  if (waittime > JOB_STEP_MS)
+    waittime = JOB_STEP_MS;
+
+  r = gp_camera_wait_for_event(gp_params.camera, waittime, &evtype, &data, gp_params.context);
+  if (r != GP_OK)
+  {
+    job.result = r;
+    job_finish();
+    return;
   }
 
-  CR(result);
-  CR(release_result);
+  if (evtype == GP_EVENT_FILE_ADDED)
+  {
+    r = save_captured_file(job_conn(), (CameraFilePath *)data, 0, job.filenumber++);
+    free(data);
+    if (r != GP_OK)
+    {
+      job.result = r;
+      job_finish();
+      return;
+    }
+    gettimeofday(&job.idle_deadline, NULL);
+    timeval_add_ms(&job.idle_deadline, TRIGGER_IDLE_MS);
+  }
+  else if (evtype != GP_EVENT_TIMEOUT && evtype != GP_EVENT_CAPTURE_COMPLETE)
+  {
+    free(data);
+  }
+}
 
-  return collect_captured_files(c, (seconds < 30 ? 30 : seconds) * 1000L + 10000L, &filenumber);
+/* called from the server main loop: one step of the running job (at most
+ * JOB_STEP_MS, except the last part of a bulb exposure), automatic release
+ * of a forgotten full press */
+void job_step(void)
+{
+  if (job.kind == JOB_NONE)
+  {
+    if (shutter_state == SHUTTER_STATE_FULL && ms_since(&shutter_pressed_at) > shutter_max_hold_ms)
+    {
+      printf("shutter: automatic release after %ld s (full press without release)\n",
+             shutter_max_hold_ms / 1000);
+      fflush(stdout);
+      job_start_release(NULL);
+    }
+    return;
+  }
+
+  if (job.kind == JOB_BULB && job.phase != JOB_PHASE_COLLECT)
+    job_step_bulb();
+  else
+    job_step_collect();
+}
+
+/* server stops: end a running job and release the shutter */
+void job_shutdown(void)
+{
+  if (job.kind == JOB_BULB && job.phase != JOB_PHASE_COLLECT)
+  {
+    job_bulb_release();
+  }
+  else if (job.kind == JOB_NONE && shutter_state != SHUTTER_STATE_RELEASED)
+  {
+    printf("shutter: released (server stops)\n");
+    set_remote_release("Release");
+    shutter_state = SHUTTER_STATE_RELEASED;
+  }
+  if (job.kind != JOB_NONE)
+  {
+    if (job.result == GP_OK)
+      job.result = GP_ERROR_CANCEL;
+    job_finish();
+  }
 }
 
 int capture_generic(struct mg_connection *c, CameraCaptureType type, const char __unused__ *name, int download)
@@ -1484,6 +1776,9 @@ int capture_generic(struct mg_connection *c, CameraCaptureType type, const char 
              glob_bulblength);
     }
   }
+
+  /* do not report files of earlier actions */
+  drain_stale_events();
 
   while (++frames)
   {
@@ -1679,40 +1974,12 @@ int capture_generic(struct mg_connection *c, CameraCaptureType type, const char 
         printf(_("Awakened by SIGUSR1...\n"));
     }
   }
-  /* The final capture will fall out of the loop into this case,
-   * so make sure we wait a bit for the the camera to finish stuff.
-   */
-  gettimeofday(&expose_end_time, NULL);
-  waittime = 3000;
-  /* tricky, this loop might need to download both JPG and RAW. so wait longer. */
-  /*if (glob_frames || end_next || !glob_interval || glob_bulblength) waittime = 2000;*/
-  /* Drain the event queue at the end and download left over added images */
-  while (1)
-  {
-    int realwait = waittime - (-timediff_now(&expose_end_time));
-    if (realwait < -3)
-      break; /* wait at most 6 seconds */
-
-    if (realwait < 0)
-      realwait = 0; /* just drain the queue now */
-    result = wait_and_handle_event(c, realwait, &evtype, download);
-    if ((result != GP_OK) || (evtype == GP_EVENT_TIMEOUT))
-    {
-      /*printf("Timeout or error, leaving loop.\n");*/
-      break;
-    }
-    if (evtype == GP_EVENT_CAPTURE_COMPLETE)
-    {
-      /*printf("Capture complete, waiting final 0.1s.\n");*/
-      waittime = 100;
-    }
-    if (evtype == GP_EVENT_FILE_ADDED)
-    { /* Restart timer, more image data might come. */
-      /*printf("File added, waiting more %gs.\n", waittime/1000.0);*/
-      gettimeofday(&expose_end_time, NULL);
-    }
-  }
-  return GP_OK;
+  /* The final capture will fall out of the loop into this case: collect
+   * the remaining files (e.g. the JPEG of RAW+JPEG) until no new file came
+   * for TRIGGER_IDLE_MS, at most 3 s. */
+  if (result == GP_OK)
+    result = collect_captured_files(c, 3000L, &fileNumber, download);
+  return result;
 }
 
 /* Set/init global variables                                    */
@@ -1754,6 +2021,7 @@ thread_func(void *data)
       last = t;
     }
     pthread_testcancel();
+    usleep(100000); /* do not spin (also a cancellation point) */
   }
 
   pthread_cleanup_pop(1);

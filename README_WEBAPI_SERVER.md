@@ -8,7 +8,7 @@ I need to control my camera via a small embedded controller so i decided to impl
 [mongoose](https://github.com/cesanta/mongoose) HTTP server. It is built
 together with `gphoto2` from this repository.
 
-Current versions: WebAPI server 1.0.2, gphoto2 2.5.32.1, mongoose 7.24
+Current versions: WebAPI server 1.1.0, gphoto2 2.5.32.1, mongoose 7.24
 (bundled in `gphoto2/mongoose`), tested with libgphoto2 2.5.34 and a
 Canon EOS 550D.
 
@@ -82,10 +82,23 @@ html_root=
 - On Linux desktops the gvfs camera monitor (`gvfs-gphoto2-volume-monitor`)
   claims the camera. Stop and mask it, otherwise the server cannot access
   the camera ("Could not claim the USB device").
-- The server ignores SIGTERM. Stop it with `/api/server/shutdown` or
-  `kill -9`.
-- The server handles one request at a time. During a capture, especially a
-  long exposure, other requests wait.
+- Stop the server with SIGTERM/SIGINT (`kill`, Ctrl-C) or
+  `/api/server/shutdown`: it finishes a running capture, releases a pressed
+  shutter and closes the camera. A second signal terminates it at once.
+  (Before 1.1.0 the server ignored SIGTERM.)
+- The server runs in one thread. Long running captures (`trigger-capture`,
+  `capture-bulb`, `shutter/release` after a full press) run as a *job* in
+  the main loop: while the job waits for the camera, the server answers
+  other requests (`shutter/state`, `config`, `file`, ...); the response of
+  the job comes when it is done. Only one job at a time: other captures get
+  HTTP 409 with `return_code: -110` (camera busy), also while the shutter is
+  fully pressed. Short actions (`capture-image`, `file/get`, `config`) still
+  block the server while they run.
+- Before a capture the server drops camera events left over from earlier
+  actions (e.g. a photo taken at the camera body), so a capture reports only
+  its own files.
+- All responses carry `Access-Control-Allow-Origin: *`, so a web app from a
+  different origin can use the API.
 - All responses carry `Access-Control-Allow-Origin: *`, so a web app from a
   different origin can use the API.
 
@@ -109,7 +122,7 @@ a gphoto2 result code, `0` means OK, a negative value is an error
   ```jsonc
   {
     result: [
-      { name: "webapi_server", version: "1.0.2" },
+      { name: "webapi_server", version: "1.1.0" },
       { name: "gphoto2", version: "2.5.32.1", libs: "gcc, popt(m), exif, cdk, no aa, jpeg, readline, mongoose" },
       { name: "libgphoto2", version: "2.5.34", libs: "standard camlibs, gcc, no ltdl, EXIF" },
       { name: "libgphoto2_port", version: "0.12.2", libs: "iolibs: disk ptpip serial usb1 usbdiskdirect usbscsi, ..." },
@@ -225,6 +238,8 @@ config `/main/settings/capturetarget` (internal RAM or memory card).
   as no further file arrived for 1 second, at the latest after `timeout` ms
   (optional, default 10000, max 60000), e.g. `/api/trigger-capture?timeout=5000`.
   The response has the same `images` format as `capture-image`.
+  Runs as a job (see notes): HTTP 409 / `return_code: -110` while another
+  capture runs or the shutter is fully pressed.
 
 - `http://<server ip>:8866/api/capture-bulb?seconds=30`
 
@@ -234,8 +249,9 @@ config `/main/settings/capturetarget` (internal RAM or memory card).
   opening of the shutter (camera event `BulbExposureTime 0`), so the time
   for focusing is not part of the exposure. Then it waits for the new files
   like `trigger-capture` (with long exposure noise reduction this takes about
-  as long again). The server cannot answer other requests during the
-  exposure.
+  as long again). Runs as a job: the server answers other requests during
+  the exposure, except in its last 1.5 seconds (a request handled then would
+  delay the release).
 
   response
 
@@ -250,7 +266,7 @@ config `/main/settings/capturetarget` (internal RAM or memory card).
   ```
 
   errors: HTTP 400 for invalid `seconds`, HTTP 409 if the shutter speed is not
-  "Bulb", `return_code: -10` with `error_message` if the shutter did not open
+  "Bulb" or the camera is busy (another capture, shutter fully pressed), `return_code: -10` with `error_message` if the shutter did not open
   within 15 seconds (autofocus failed?).
 
   Note: for bulb shots the EOS 550D writes full seconds (rounded down) as
@@ -270,10 +286,16 @@ Manual shutter control like the shutter button (Canon EOS remote release):
   press the shutter fully (with AF, or with the focus of a preceding
   half press) and keep it pressed, e.g. for bulb exposures of any length.
   `/api/shutter/press` is an alias (server 0.0.16). Response `{ return_code: 0 }`.
+  The server releases the shutter automatically after `max_seconds`
+  (optional, default 3600), e.g. `/api/shutter/full-press?max_seconds=7200`,
+  in case the client is gone, and when it stops. While the shutter is
+  fully pressed, captures and `show-preview` get HTTP 409 and the
+  `capture-movie` stream pauses.
 
 - `http://<server ip>:8866/api/shutter/release`
 
-  release the shutter. After a full press it waits for the new files.
+  release the shutter. After a full press it waits for the new files (as a
+  job, see notes); after a half press or without press it returns at once.
   Response like `capture-image` plus `released_from` (`"half"`, `"full"`
   or `"released"`) and `held_ms` (time between full press and release
   command, `-1` if the shutter was not fully pressed via the API). After only
@@ -295,7 +317,8 @@ Manual shutter control like the shutter button (Canon EOS remote release):
   `<img src="http://<server ip>:8866/api/capture-movie">`. The frames are
   captured in the server's main loop; several streams at the same time get
   the same frames, other API calls are answered between the frames. While a
-  capture (e.g. a long exposure) runs, the stream pauses.
+  capture (e.g. a long exposure) runs, the stream pauses. If the camera
+  delivers no frames for about 5 seconds, the server closes the streams.
 
 - `http://<server ip>:8866/api/preview/stop`
 
@@ -422,6 +445,8 @@ Settings that depend on the mode (e.g. Av in mode P) offer only one choice.
   ``` 
 
 - `http://<server ip>:8866/api/file/list/<path to folder>` 
+
+  `/api/file/list/` lists the root folder.
 
   response
   
