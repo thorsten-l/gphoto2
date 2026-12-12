@@ -66,7 +66,7 @@ static const char **gphoto2_frontend_version(GPVersionVerbosity verbose)
 #else
 		"no cdk (for accessing configuration options)",
 #endif
-#ifdef HAVE_AA
+#if defined(HAVE_AA) && !defined(GPHOTO2_WEBAPI)
 		"aa (for displaying live previews)",
 #else
 		"no aa (for displaying live previews)",
@@ -104,7 +104,7 @@ static const char **gphoto2_frontend_version(GPVersionVerbosity verbose)
 #else
 		"no cdk",
 #endif
-#ifdef HAVE_AA
+#if defined(HAVE_AA) && !defined(GPHOTO2_WEBAPI)
 		"aa",
 #else
 		"no aa",

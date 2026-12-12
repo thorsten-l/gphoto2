@@ -53,7 +53,7 @@
 #include <gphoto2/gphoto2-filesys.h>
 #include <gphoto2/globals.h>
 
-#ifdef HAVE_AA
+#if defined(HAVE_AA) && !defined(GPHOTO2_WEBAPI) /* no aalib in gphoto2-webapi */
 #  include "gphoto2-cmd-capture.h"
 #endif
 
@@ -1046,7 +1046,7 @@ _action_camera_capture_preview (GPParams *p, int viewasciiart) {
 		}
 	}
 
-#ifdef HAVE_AA
+#if defined(HAVE_AA) && !defined(GPHOTO2_WEBAPI) /* no aalib in gphoto2-webapi */
 	if (viewasciiart)
 		r = gp_cmd_capture_preview (p->camera, file, p->context);
 	else
