@@ -18,9 +18,9 @@ distclean-local:
 
 # Where to get mongoose from
 MONGOOSE_REPO    = https://github.com/cesanta/mongoose.git
-MONGOOSE_RELEASE = 7.7
+MONGOOSE_RELEASE = 7.24
 
-# The files to copy from the upstream mongoose repo to gphoto2/mongoose/
+# The files to copy from the upstream mongoose repo to gphoto2/server/mongoose/
 MONGOOSE_FILES  =
 MONGOOSE_FILES += README.md
 MONGOOSE_FILES += LICENSE
@@ -47,6 +47,6 @@ update-mongoose:
 	  fi; \
 	  git checkout "$$latest" ); \
 	for f in $(MONGOOSE_FILES); do \
-	  cp -f "mongoose-repo/$$f" "$(srcdir)/gphoto2/mongoose/$$f"; \
+	  cp -f "mongoose-repo/$$f" "$(srcdir)/gphoto2/server/mongoose/$$f"; \
 	done; \
-	(cd "$(srcdir)"; git diff gphoto2/mongoose)
+	(cd "$(srcdir)"; git diff gphoto2/server/mongoose)

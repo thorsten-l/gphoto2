@@ -25,7 +25,7 @@ common_sources      += spawnve.c   spawnve.h
 common_sources      += version.c   version.h
 common_sources      += range.c     range.h
 
-common_cppflags     += -I$(srcdir)/mongoose
+common_cppflags     += -I$(srcdir)/server/mongoose
 
 common_cppflags     += -I$(top_srcdir)
 common_cppflags     += -I$(top_srcdir)/gphoto2
@@ -95,12 +95,33 @@ gphoto2_webapi_LDADD         = $(common_ldadd)
 gphoto2_webapi_LDFLAGS       = $(common_ldflags)
 gphoto2_webapi_SOURCES       = $(common_sources)
 
-gphoto2_webapi_SOURCES      += gphoto2-webapi.c gphoto2-webapi.h
-gphoto2_webapi_SOURCES      += mongoose/mongoose.c mongoose/mongoose.h
-gphoto2_webapi_SOURCES      += server.c server.h
+gphoto2_webapi_SOURCES      += server/webapi-common.h server/gphoto2-webapi.h server/server.h
+# camera side: main program, files, capture, remote release, jobs, sequences
+gphoto2_webapi_SOURCES      += server/webapi-main.c
+gphoto2_webapi_SOURCES      += server/files.c
+gphoto2_webapi_SOURCES      += server/capture.c
+gphoto2_webapi_SOURCES      += server/shutter.c
+gphoto2_webapi_SOURCES      += server/jobs.c
+gphoto2_webapi_SOURCES      += server/sequence.c
+# HTTP side: main loop, routing, helpers, auth, camera connection, streams, settings
+gphoto2_webapi_SOURCES      += server/server.c
+gphoto2_webapi_SOURCES      += server/router.c
+gphoto2_webapi_SOURCES      += server/http.c
+gphoto2_webapi_SOURCES      += server/auth.c
+gphoto2_webapi_SOURCES      += server/camera.c
+gphoto2_webapi_SOURCES      += server/stream.c
+gphoto2_webapi_SOURCES      += server/webcfg.c
+# the API calls
+gphoto2_webapi_SOURCES      += server/api-server.c
+gphoto2_webapi_SOURCES      += server/api-capture.c
+gphoto2_webapi_SOURCES      += server/api-preview.c
+gphoto2_webapi_SOURCES      += server/api-config.c
+gphoto2_webapi_SOURCES      += server/api-file.c
+gphoto2_webapi_SOURCES      += server/mongoose/mongoose.c server/mongoose/mongoose.h
 
 gphoto2_webapi_CPPFLAGS     += -DPROGNAME=\"gphoto2-webapi\"
 gphoto2_webapi_CPPFLAGS     += -DGPHOTO2_WEBAPI
+gphoto2_webapi_CPPFLAGS     += -I$(srcdir)/server
 
 # FIXME: Does interactive config make sense for gphoto2-webapi?
 if HAVE_CDK

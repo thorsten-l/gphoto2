@@ -1,8 +1,25 @@
 # Changelog - gphoto2-webapi server
 
 All notable changes of the `gphoto2-webapi` REST server
-(`WEBAPI_SERVER_VERSION` in `gphoto2/gphoto2-webapi.h`).
+(`WEBAPI_SERVER_VERSION` in `gphoto2/server/gphoto2-webapi.h`).
 The API documentation is in [README_WEBAPI_SERVER.md](README_WEBAPI_SERVER.md).
+
+## 1.3.0 - 2026-12-12
+
+### Changed
+
+- **Source layout.** The server sources moved to `gphoto2/server/` and
+  are split into modules: `webapi-main.c`, `files.c`, `capture.c`,
+  `shutter.c`, `jobs.c`, `sequence.c` (camera side), `server.c`,
+  `router.c`, `http.c`, `auth.c`, `camera.c`, `stream.c`, `webcfg.c` and
+  `api-server.c`, `api-capture.c`, `api-preview.c`, `api-config.c`,
+  `api-file.c` (HTTP side); mongoose is in `gphoto2/server/mongoose/`.
+  No change of the API or of the behaviour.
+- New header `webapi-common.h` (includes and helper macros of all modules);
+  the internal interfaces are declared in `gphoto2-webapi.h` (camera
+  side) and `server.h` (HTTP side).
+- `make update-mongoose` copies to `gphoto2/server/mongoose/`,
+  `MONGOOSE_RELEASE` is 7.24.
 
 ## 1.2.0 - 2026-12-12
 

@@ -8,8 +8,8 @@ I need to control my camera via a small embedded controller so i decided to impl
 [mongoose](https://github.com/cesanta/mongoose) HTTP server. It is built
 together with `gphoto2` from this repository.
 
-Current versions: WebAPI server 1.2.0, gphoto2 2.5.32.1, mongoose 7.24
-(bundled in `gphoto2/mongoose`), tested with libgphoto2 2.5.34 and a
+Current versions: WebAPI server 1.3.0, gphoto2 2.5.32.1, mongoose 7.24
+(bundled in `gphoto2/server/mongoose`), tested with libgphoto2 2.5.34 and a
 Canon EOS 550D.
 
 A browser front end is available as
@@ -31,6 +31,9 @@ make install
 ```
 
 This installs `gphoto2` and `gphoto2-webapi` to `/opt/gphoto2/bin`.
+
+The server sources are in `gphoto2/server/` (one module per topic, see
+[DEVELOPMENT_WEBAPI_SERVER.md](DEVELOPMENT_WEBAPI_SERVER.md)).
 
 ## Run server
 
@@ -162,7 +165,7 @@ a gphoto2 result code, `0` means OK, a negative value is an error
   ```jsonc
   {
     result: [
-      { name: "webapi_server", version: "1.2.0" },
+      { name: "webapi_server", version: "1.3.0" },
       { name: "gphoto2", version: "2.5.32.1", libs: "gcc, popt(m), exif, cdk, no aa, jpeg, readline, mongoose" },
       { name: "libgphoto2", version: "2.5.34", libs: "standard camlibs, gcc, no ltdl, EXIF" },
       { name: "libgphoto2_port", version: "0.12.2", libs: "iolibs: disk ptpip serial usb1 usbdiskdirect usbscsi, ..." },

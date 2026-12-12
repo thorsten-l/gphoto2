@@ -22,8 +22,9 @@
 /*
  * gphoto2-webapi - the gphoto2 command line tool with an embedded REST
  * server (mongoose). This header declares the camera side of the server,
- * implemented in gphoto2-webapi.c; the HTTP side (routing, main loop,
- * authentication, camera connection) is in server.c / server.h.
+ * implemented in webapi-main.c, files.c, capture.c, shutter.c, jobs.c and
+ * sequence.c; the HTTP side (main loop, routing, API calls) is declared
+ * in server.h.
  *
  * Overview for developers: DEVELOPMENT_WEBAPI_SERVER.md in the repository
  * root. API reference: README_WEBAPI_SERVER.md.
@@ -57,7 +58,7 @@
 #endif
 
 /* version reported by /api/version; see CHANGELOG_WEBAPI_SERVER.md */
-#define WEBAPI_SERVER_VERSION "1.2.0"
+#define WEBAPI_SERVER_VERSION "1.3.0"
 
 /* ------------------------------------------------------------ helpers */
 
@@ -183,5 +184,50 @@ long	seq_next_ms (void);
 
 /* write the status JSON object of the current / last sequence as chunks */
 void	seq_print_status (struct mg_connection *c);
+
+/* ------------------------------------------------------------------
+ * Shared between the modules of the camera side (not called by the API
+ * handlers). All of it runs in the single server thread.
+ */
+
+/* webapi-main.c: CLI options --frames, --interval, --bulb (capture_generic) */
+extern int glob_frames;
+extern int glob_interval;
+extern int glob_bulblength;
+
+/* capture.c */
+
+/* a capture is complete after this long without a new file (RAW + JPEG
+ * arrive as two files) */
+#define TRIGGER_IDLE_MS 1000
+
+/* ms from now until target (negative: target is in the past) */
+long	timediff_now (struct timeval *target);
+/* ms since start */
+long	ms_since (const struct timeval *start);
+/* tv += ms */
+void	timeval_add_ms (struct timeval *tv, long ms);
+/* drop camera events left over from earlier actions */
+void	drain_stale_events (void);
+/* report one new file as element of the "images" array (filenumber 0 =
+ * first element); download: also save it in the working directory */
+int	save_captured_file (struct mg_connection *c, CameraFilePath *path, int download, int filenumber);
+
+/* shutter.c: state of the remote release (written by the release job) */
+extern struct timeval shutter_pressed_at;
+extern int shutter_state;           /* SHUTTER_STATE_* */
+extern long shutter_max_hold_ms;    /* automatic release of a full press */
+/* set "eosremoterelease" (e.g. "Press Full AF", "Release") */
+int	set_remote_release (const char *value);
+
+/* jobs.c: start / end a job (kind JOB_* in jobs.c) */
+void	job_begin (struct mg_connection *c, int kind);
+void	job_finish (void);
+
+/* sequence.c: called by the jobs */
+int	seq_in_shot (void);       /* TRUE while a job of the sequence runs */
+void	seq_shot_done (int result, const char *files, long exposure_ms);
+void	seq_end (const char *reason);
+void	seq_step (void);          /* next image after the pause */
 
 #endif /* !defined(GPHOTO2_WEBAPI_H) */

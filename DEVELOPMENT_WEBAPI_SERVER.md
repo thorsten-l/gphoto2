@@ -22,14 +22,51 @@ gphoto2-webapi [gphoto2 options] [--server-url=URL] [--auth-*] [--html-root=DIR]
 
 ## 2. Source files
 
+All server sources are in `gphoto2/server/` (built by `gphoto2/Makefile.am`
+together with the shared gphoto2 files in `gphoto2/`).
+
+Headers:
+
 | file | content |
 |---|---|
-| `gphoto2/server.c` | HTTP side: request router, main loop, authentication, camera connection, MJPEG streams, config file |
-| `gphoto2/server.h` | `WebAPIServerConfig` (settings), `webapi_server_initialize()`, `webapi_server()` |
-| `gphoto2/gphoto2-webapi.c` | main program (copy of gphoto2's `main.c`) and the camera side: file download, capture, shutter control, jobs, sequences |
-| `gphoto2/gphoto2-webapi.h` | declarations of the camera side, `WEBAPI_SERVER_VERSION` |
+| `webapi-common.h` | included first by every module: system, libgphoto2, gphoto2 and mongoose headers, helper macros (`CR`, `CHECK`, `CL`, ...), `extern GPParams gp_params` |
+| `gphoto2-webapi.h` | camera side: `WEBAPI_SERVER_VERSION`, files, capture, shutter, jobs, sequences (+ the functions shared between these modules) |
+| `server.h` | HTTP side: `WebAPIServerConfig` (settings), `webapi_server()`, response helpers and macros, auth, camera connection, streams, the `api_*` handlers |
+
+Camera side:
+
+| file | content |
+|---|---|
+| `webapi-main.c` | `main()` (copy of gphoto2's `main.c`): popt options, auto detection, timeout thread, signals |
+| `files.c` | downloading camera files into an HTTP response or to disk (`file/get`, `file/download`) |
+| `capture.c` | camera events and new files (`drain_stale_events()`, `collect_captured_files()`, `save_captured_file()`), `capture_generic()`, time helpers |
+| `shutter.c` | Canon EOS remote release, half / full press, `bulb_mode_active()` |
+| `jobs.c` | long running captures as jobs (`job_step()`) |
+| `sequence.c` | image sequences on top of the jobs |
+
+HTTP side:
+
+| file | content |
+|---|---|
+| `server.c` | `webapi_server()`: start-up and the main loop |
+| `router.c` | `handle_event()` (request routing) and `fn()` (keep-alive) |
+| `http.c` | `http_match_uri()`, response headers, `http_200()`, `camera_busy()`, `parse_seconds_ms()` |
+| `auth.c` | session token, `auth_ok()` |
+| `camera.c` | camera connection: `camera_check()`, reconnect |
+| `stream.c` | capture-movie MJPEG streams (`stream_movie_frames()`) |
+| `webcfg.c` | settings and the config file `$HOME/.gphoto/webapi.config` |
+| `api-server.c` | `/api/auth/token`, `/api/camera/status`, `/api/version`, `/api/server/shutdown`, `/api/auto-detect` |
+| `api-capture.c` | `/api/sequence/...`, `/api/trigger-capture`, `/api/shutter/...`, `/api/capture-bulb`, `/api/capture-image(-download)` |
+| `api-preview.c` | `/api/show-preview`, `/api/capture-movie`, `/api/preview/stop` |
+| `api-config.c` | `/api/config/...` |
+| `api-file.c` | `/api/file/...` |
+| `mongoose/` | mongoose 7.24 (single file library, vendored; `make update-mongoose`) |
+
+Outside of `gphoto2/server/`:
+
+| file | content |
+|---|---|
 | `gphoto2/actions.c` | gphoto2 CLI actions shared with `gphoto2`; with `GPHOTO2_WEBAPI` several of them write JSON (`auto_detect_action`, `list_config_action`, `get_config_action`, `print_exif_action`, ...) |
-| `gphoto2/mongoose/` | mongoose 7.24 (single file library, vendored) |
 | `tests/server/test_webapi.py` | API test suite against a running server |
 
 `#ifdef GPHOTO2_WEBAPI` / `#ifndef GPHOTO2_WEBAPI` in the shared files
@@ -38,7 +75,7 @@ build. The CLI keeps the upstream behaviour.
 
 ## 3. Start-up
 
-1. `main()` (`gphoto2-webapi.c`) calls `webapi_server_initialize()`: the
+1. `main()` (`webapi-main.c`) calls `webapi_server_initialize()`: the
    defaults and `$HOME/.gphoto/webapi.config` are loaded **before** the
    options are parsed, so options override the file.
 2. popt parses the options; the server options (`--server-url`,
@@ -89,8 +126,8 @@ the handler. Everything that waits for the camera for a long time is a
 
 ## 5. Answering a request
 
-`fn()` is the mongoose event handler. It calls `handle_event()` and then
-marks the response as complete (see 5.2).
+`fn()` (`router.c`) is the mongoose event handler. It calls
+`handle_event()` and then marks the response as complete (see 5.2).
 
 ### 5.1 The router: `handle_event()`
 
@@ -100,7 +137,10 @@ For `MG_EV_HTTP_MSG` (a complete request):
    `Access-Control-Allow-Headers: Authorization`, no authentication.
 2. `/` without `--html-root` -> version JSON.
 3. `/api/...` with `auth_enabled` and without valid credentials -> `401`.
-4. One `else if (http_match_uri(hm, "/api/..."))` per API call.
+4. The API handlers `api_server()`, `api_capture()`, `api_preview()`,
+   `api_config()`, `api_file()` (`api-*.c`), one after the other. Each has
+   one `if` / `else if (http_match_uri(hm, "/api/..."))` per API call and
+   returns `TRUE` if it answered the request.
    `http_match_uri()` wraps `mg_match()` (glob: `#` matches anything,
    `*` anything but `/`).
 5. Other paths with `--html-root` -> static files (`mg_http_serve_dir`).
@@ -111,9 +151,9 @@ Response styles:
 - **chunked JSON** (most calls): `MG_HTTP_CHUNK_START` sends the header
   (`Transfer-Encoding: chunked`, CORS, JSON content type),
   `mg_http_printf_chunk()` / `JSON_PRINTF` send parts, `MG_HTTP_CHUNK_END`
-  sends the empty last chunk. Functions in `actions.c` and
-  `gphoto2-webapi.c` that get a connection write their part of the
-  object; the router writes `{` ... `"return_code": n}` around it.
+  sends the empty last chunk. Functions in `actions.c` and the camera
+  side modules that get a connection write their part of the object; the
+  API handler writes `{` ... `"return_code": n}` around it.
 - **binary** (`file/get`, `file/download`, `show-preview`): header with
   `Content-Length`, then `mg_send()`. The file is read completely first,
   so an error can still be answered with `404`.
@@ -159,7 +199,7 @@ Numbers with a fraction are parsed with `parse_seconds_ms()`, never with
 
 ## 6. Camera access
 
-The camera is `gp_params.camera` (`p->camera` in `server.c`), the context
+The camera is `gp_params.camera`, the context
 `gp_params.context`. libgphoto2 initializes the camera on first use.
 
 ### 6.1 Config values
@@ -201,7 +241,7 @@ not count, and the release is sent when the counter reaches the requested
 seconds. The EOS 550D writes this counter (full seconds) as EXIF exposure
 time.
 
-### 6.4 Lost camera, reconnect (`camera_check()` in `server.c`)
+### 6.4 Lost camera, reconnect (`camera_check()` in `camera.c`)
 
 - Every 3 s while idle (no job, no sequence, shutter released, no
   stream) the server polls one camera event (1 ms). An I/O error
@@ -221,7 +261,7 @@ API calls while the camera is gone fail with the libgphoto2 error (e.g.
 
 ## 7. Jobs (long running captures)
 
-A job is a state machine in the static struct `job` (`gphoto2-webapi.c`).
+A job is a state machine in the static struct `job` (`jobs.c`).
 `job_step()` is called after every poll and advances it by at most
 `JOB_STEP_MS` (50 ms) of waiting for camera events, so the server answers
 other requests between the steps.
@@ -251,7 +291,7 @@ During the last 1.5 s of a bulb exposure (`BULB_EXCLUSIVE_MS`) the job does
 not return to the main loop: a request handled then could delay the
 release and lengthen the exposure.
 
-**Busy rule** (`camera_busy()` in `server.c`): while a job or a sequence
+**Busy rule** (`camera_busy()` in `http.c`): while a job or a sequence
 runs, other captures, shutter calls, `show-preview` and
 `sequence/start` get HTTP 409 with `return_code -110`
 (`GP_ERROR_CAMERA_BUSY`); while the shutter is fully pressed, captures
@@ -325,8 +365,12 @@ stopped and several threads used the camera at once (frozen stream).
 
 ## 11. Adding an API call
 
-1. Add an `else if (http_match_uri(hm, "/api/your/call"))` in
-   `handle_event()` **before** the generic `#` patterns of the same prefix.
+1. Add an `else if (http_match_uri(hm, "/api/your/call"))` to the
+   `api_*()` handler of the matching `api-*.c` file, **before** the
+   generic `#` patterns of the same prefix. A new group of calls: a new
+   `api-<group>.c` with an `api_<group>()` handler, declared in `server.h`,
+   called in `handle_event()` (`router.c`) and listed in
+   `gphoto2/Makefile.am`.
 2. Camera captures: call `camera_busy(c, TRUE)` first and return if it
    answered.
 3. Complete the response in the handler (`http_200()`, chunked JSON,
