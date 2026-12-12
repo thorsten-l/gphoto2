@@ -16,7 +16,12 @@ Test groups (the read-only group always runs):
   capture   capture-image, trigger-capture, shutter half/full/release,
             busy answers (409) - takes photos (they stay on the card with
             --keep)
-  preview   show-preview, capture-movie stream, preview/stop (mirror up/down)
+  preview   show-preview, capture-movie stream (also ?fps=), preview/stop
+            (mirror up/down)
+  sequence  /api/sequence/* (server side image sequences) - takes photos
+  auth      authentication (server started with --auth-enabled; needs
+            --user and --password): 401, Basic auth, session token as
+            Bearer header and ?token=, CORS preflight
   bulb      capture-bulb with --bulb-seconds (camera in mode M, shutter
             speed "Bulb"); checks that the server answers other requests
             during the exposure
@@ -373,6 +378,61 @@ def basic_tests(t):
         check(rc(data) == 0, f"return_code {rc(data)}")
         check(data.get("streams_closed") == 0, f"streams_closed {data.get('streams_closed')}")
 
+    def camera_status():
+        data, _, _ = s.json("/api/camera/status")
+        check(rc(data) == 0, f"return_code {rc(data)}")
+        check(data.get("connected") is True, f"camera not connected: {data}")
+        check(data.get("model"), f"no model: {data}")
+
+    def config_get_multi():
+        paths = ["/main/capturesettings/autoexposuremode", "/main/imgsettings/iso", "/main/does/not/exist"]
+        data, _, secs = s.json("/api/config/get-multi?paths=" + urllib.parse.quote(",".join(paths)))
+        check(rc(data) == 0, f"return_code {rc(data)}")
+        res = data.get("results", [])
+        check([r.get("path") for r in res] == paths, f"paths {[r.get('path') for r in res]}")
+        check(rc(res[0]) == 0 and rc(res[1]) == 0, f"results {res[:2]}")
+        check(rc(res[2]) != 0, "unknown path without error")
+        single, _, _ = s.json("/api/config/get" + paths[1])
+        check(single.get("current") == res[1].get("current"), "get-multi differs from config/get")
+        empty, _, _ = s.json("/api/config/get-multi")
+        check(rc(empty) != 0 and empty.get("results") == [], f"no paths: {empty}")
+        print(f"      3 paths in {secs:.2f}s")
+
+    def config_get_speed():
+        # full paths use the single config call (server >= 1.2.0)
+        _, _, _, secs = s.request("/api/config/get/main/imgsettings/iso")
+        check(secs < 1.0, f"config/get took {secs:.2f}s")
+        print(f"      config/get {secs * 1000:.0f} ms")
+
+    def cors_preflight():
+        c = http.client.HTTPConnection(s.host, s.port, timeout=10)
+        c.request("OPTIONS", "/api/version",
+                  headers={"Origin": "http://example.test", "Access-Control-Request-Method": "GET",
+                           "Access-Control-Request-Headers": "authorization"})
+        r = c.getresponse()
+        r.read()
+        h = {k.lower(): v for k, v in r.getheaders()}
+        c.close()
+        check(r.status == 204, f"HTTP {r.status}")
+        check(h.get("access-control-allow-origin") == "*", f"headers {h}")
+        check("authorization" in h.get("access-control-allow-headers", "").lower(), f"headers {h}")
+
+    def auth_token_info():
+        data, _, _ = s.json("/api/auth/token")
+        check(rc(data) == 0 and "auth_enabled" in data, f"{data}")
+        print(f"      auth_enabled: {data['auth_enabled']}")
+
+    def sequence_status_and_bad_params():
+        data, _, _ = s.json("/api/sequence/status")
+        for k in ("running", "phase", "count", "done", "shots", "return_code"):
+            check(k in data, f"{k} missing: {data}")
+        check(data["running"] is False, "a sequence is running")
+        for q in ("count=0&interval=1", "count=2&interval=-1", "count=2&interval=abc", "count=2&interval=1&bulb=9999", ""):
+            bad, _, _ = s.json("/api/sequence/start?" + q, expect_status=400)
+            check(rc(bad) != 0, f"{q}: {bad}")
+        stop, _, _ = s.json("/api/sequence/stop")
+        check(stop.get("running") is False, f"stop when idle: {stop}")
+
     def web_root():
         status, headers, body, _ = s.request("/")
         check(status == 200, f"HTTP {status}")
@@ -393,6 +453,10 @@ def basic_tests(t):
         ("keep-alive, mixed requests", keep_alive),
         ("capture-bulb bad parameters -> 400", bulb_bad_parameters),
         ("preview/stop without stream", preview_stop_idle),
+        ("camera/status", camera_status), ("config/get-multi", config_get_multi),
+        ("config/get with full path is fast", config_get_speed),
+        ("CORS preflight (OPTIONS)", cors_preflight), ("auth/token info", auth_token_info),
+        ("sequence/status, bad parameters -> 400", sequence_status_and_bad_params),
     ]:
         t.run("basic", name, func)
 
@@ -597,6 +661,14 @@ def preview_tests(t):
         check(len(frames) >= 10, f"only {len(frames)} frames")
         check(distinct >= 2, "frames do not change (still image)")
 
+    def movie_fps_limit():
+        req = f"GET /api/capture-movie?fps=5 HTTP/1.1\r\nHost: x\r\n{s.auth_header_lines()}\r\n".encode()
+        start = time.monotonic()
+        data = s.raw(req, 5.0)
+        frames = data.count(b"\xff\xd8\xff")
+        print(f"      ?fps=5: {frames} frames in {time.monotonic() - start:.1f} s")
+        check(5 <= frames <= 27, f"{frames} frames")
+
     def movie_reopen():
         # the stream must work again after the client closed it
         for i in range(2):
@@ -654,6 +726,7 @@ def preview_tests(t):
     for name, func in [
         ("show-preview x3", show_preview),
         ("capture-movie stream", movie_stream),
+        ("capture-movie ?fps=5", movie_fps_limit),
         ("capture-movie reopen", movie_reopen),
         ("two streams + API", two_streams_and_api),
         ("preview/stop closes the stream", preview_stop_closes_stream),
@@ -712,6 +785,150 @@ def bulb_tests(t):
     t.run("bulb", f"capture-bulb {seconds}s, API during exposure", bulb_exposure)
 
 
+# ---------------------------------------------------------------- sequence
+
+
+def wait_sequence(s, timeout):
+    """poll /api/sequence/status until the sequence ended"""
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        data, _, _ = s.json("/api/sequence/status", timeout=30)
+        if not data["running"]:
+            return data
+        time.sleep(0.5)
+    s.json("/api/sequence/stop")
+    raise AssertionError(f"sequence still running after {timeout}s")
+
+
+def sequence_tests(t):
+    s = t.s
+
+    def sequence_trigger():
+        data, _, _ = s.json("/api/sequence/start?count=2&interval=1.5")
+        check(rc(data) == 0, f"start: {data}")
+        st = wait_sequence(s, 120)
+        check(st["end"] == "done" and st["done"] == 2, f"end {st['end']}, done {st['done']}, rc {rc(st)}")
+        shots = st["shots"]
+        check(len(shots) == 2 and all(rc(x) == 0 and x["files"] for x in shots), f"shots {shots}")
+        pause = shots[1]["started_ms"] - (shots[0]["started_ms"] + shots[0]["duration_ms"])
+        print(f"      images {[x['files'][-1].rsplit('/', 1)[-1] for x in shots]}, pause {pause} ms")
+        check(1400 <= pause <= 2500, f"pause {pause} ms (1500 requested)")
+
+    def sequence_busy():
+        data, _, _ = s.json("/api/sequence/start?count=2&interval=5")
+        check(rc(data) == 0, f"start: {data}")
+        try:
+            for path in ("/api/capture-image", "/api/shutter/half-press", "/api/sequence/start?count=1&interval=0",
+                         "/api/trigger-capture"):
+                busy, _, _ = s.json(path, expect_status=409, timeout=30)
+                check(rc(busy) == -110, f"{path}: {busy}")
+            _, _, secs = s.json("/api/version")
+            check(secs < 1.5, f"version took {secs:.2f}s during the sequence")
+        finally:
+            s.json("/api/sequence/stop")
+        st = wait_sequence(s, 120)
+        check(st["end"] == "aborted", f"end {st['end']}")
+
+    def sequence_stop_in_pause():
+        data, _, _ = s.json("/api/sequence/start?count=3&interval=30")
+        check(rc(data) == 0, f"start: {data}")
+        end = time.monotonic() + 90
+        while time.monotonic() < end:
+            st, _, _ = s.json("/api/sequence/status")
+            if st["done"] >= 1 and st["phase"] == "wait":
+                break
+            time.sleep(0.3)
+        check(st["phase"] == "wait", f"no pause reached: {st}")
+        check(st["next_image_in_ms"] > 0, f"next_image_in_ms {st['next_image_in_ms']}")
+        stop, _, secs = s.json("/api/sequence/stop")
+        check(stop["running"] is False and stop["end"] == "aborted" and stop["done"] == 1, f"{stop}")
+        check(secs < 1.0, f"stop took {secs:.2f}s")
+
+    for name, func in [
+        ("sequence 2 images, pause 1.5 s", sequence_trigger),
+        ("sequence: other captures 409", sequence_busy),
+        ("sequence: stop during the pause", sequence_stop_in_pause),
+    ]:
+        t.run("sequence", name, func)
+
+
+# -------------------------------------------------------------------- auth
+
+
+def auth_tests(t):
+    s = t.s
+
+    def plain(path, headers=None):
+        c = http.client.HTTPConnection(s.host, s.port, timeout=15)
+        c.request("GET", path, headers=headers or {})
+        r = c.getresponse()
+        body = r.read()
+        h = {k.lower(): v for k, v in r.getheaders()}
+        c.close()
+        return r.status, h, body
+
+    def token():
+        if "token" not in t.state:
+            data, _, _ = s.json("/api/auth/token")
+            check(data.get("auth_enabled") is True, "server runs without --auth-enabled")
+            check(len(data.get("token", "")) >= 16, f"token {data}")
+            t.state["token"] = data["token"]
+        return t.state["token"]
+
+    def need_auth():
+        if not t.args.user:
+            raise SkipTest("needs --user and --password")
+        data, _, _ = s.json("/api/auth/token")
+        if not data.get("auth_enabled"):
+            raise SkipTest("server runs without --auth-enabled")
+
+    def no_credentials():
+        need_auth()
+        status, h, body = plain("/api/version")
+        check(status == 401, f"HTTP {status}")
+        check(h.get("access-control-allow-origin") == "*", "401 without CORS header")
+        check(json.loads(body).get("return_code") == -1, f"body {body!r}")
+
+    def wrong_password():
+        need_auth()
+        import base64
+        bad = base64.b64encode(f"{t.args.user}:wrong-{t.args.password}".encode()).decode()
+        status, _, _ = plain("/api/version", {"Authorization": "Basic " + bad})
+        check(status == 401, f"HTTP {status}")
+
+    def bearer_token():
+        need_auth()
+        status, _, _ = plain("/api/version", {"Authorization": "Bearer " + token()})
+        check(status == 200, f"HTTP {status}")
+        status, _, _ = plain("/api/version", {"Authorization": "Bearer " + "0" * 32})
+        check(status == 401, f"wrong token: HTTP {status}")
+
+    def query_token():
+        need_auth()
+        status, _, _ = plain("/api/camera/status?token=" + token())
+        check(status == 200, f"HTTP {status}")
+        status, _, _ = plain("/api/camera/status?token=0123")
+        check(status == 401, f"wrong token: HTTP {status}")
+
+    def preflight_without_credentials():
+        need_auth()
+        c = http.client.HTTPConnection(s.host, s.port, timeout=10)
+        c.request("OPTIONS", "/api/version")
+        r = c.getresponse()
+        r.read()
+        c.close()
+        check(r.status == 204, f"HTTP {r.status}")
+
+    for name, func in [
+        ("no credentials -> 401 (with CORS)", no_credentials),
+        ("wrong password -> 401", wrong_password),
+        ("session token as Bearer header", bearer_token),
+        ("session token as ?token=", query_token),
+        ("OPTIONS without credentials -> 204", preflight_without_credentials),
+    ]:
+        t.run("auth", name, func)
+
+
 # ---------------------------------------------------------------- download
 
 
@@ -755,17 +972,17 @@ def main():
     ap.add_argument("--url", default="http://localhost:8866", help="server URL (default %(default)s)")
     ap.add_argument("--user", help="user name (server with auth_enabled)")
     ap.add_argument("--password", help="password")
-    for g in ("write", "capture", "preview", "bulb", "download", "shutdown"):
+    for g in ("write", "capture", "preview", "sequence", "bulb", "auth", "download", "shutdown"):
         ap.add_argument(f"--{g}", action="store_true", help=f"run the {g} tests")
     ap.add_argument("--all", action="store_true",
-                    help="write, capture, preview and bulb (not download, not shutdown)")
+                    help="write, capture, preview, sequence, bulb and auth (not download, not shutdown)")
     ap.add_argument("--bulb-seconds", type=int, default=5, help="bulb exposure time (default %(default)s)")
     ap.add_argument("--full", action="store_true", help="config/get for every setting")
     ap.add_argument("--slow", action="store_true", help="also the slow tests (automatic release)")
     ap.add_argument("--stop-on-failure", "-x", action="store_true")
     args = ap.parse_args()
     if args.all:
-        args.write = args.capture = args.preview = args.bulb = True
+        args.write = args.capture = args.preview = args.sequence = args.bulb = args.auth = True
 
     server = Server(args.url, args.user, args.password)
     try:
@@ -785,8 +1002,12 @@ def main():
         t.run("preview", "preview/stop (cleanup)", lambda: server.json("/api/preview/stop"))
     if args.capture:
         capture_tests(t)
+    if args.sequence:
+        sequence_tests(t)
     if args.bulb:
         bulb_tests(t)
+    if args.auth:
+        auth_tests(t)
     if args.download:
         download_tests(t)
     if args.shutdown:

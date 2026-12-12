@@ -19,6 +19,40 @@
  * Boston, MA  02110-1301  USA
  */
 
+/*
+ * gphoto2-webapi.c - main program and camera side of gphoto2-webapi
+ *
+ * This file started as a copy of gphoto2's main.c. It still contains the
+ * command line handling of gphoto2 (popt options, camera auto detection,
+ * file name patterns, hooks), so all gphoto2 options work; "--server"
+ * starts the REST server (server.c) instead of a CLI action.
+ *
+ * Server specific parts, top to bottom:
+ *
+ *  - save_file_to_file(), get_file_http_common(), get_file_common():
+ *    downloading camera files into an HTTP response or to disk
+ *  - save_captured_file(): reports one new file as an element of the
+ *    "images" JSON array (and downloads it for capture-image-download)
+ *  - drain_stale_events(), collect_captured_files(): the camera event
+ *    queue - new files are announced as GP_EVENT_FILE_ADDED
+ *  - bulb_mode_active(), set_remote_release(): Canon EOS remote release
+ *  - shutter_*(): manual shutter control (half / full / release)
+ *  - job_*(): long running captures as state machines advanced by
+ *    job_step() from the server main loop (trigger-capture, bulb,
+ *    release after a full press)
+ *  - seq_*(): image sequences, built on the jobs
+ *  - capture_generic(): synchronous capture (capture-image)
+ *  - main(): with --server, a missing camera is not an error (the server
+ *    waits for one, see camera_check() in server.c)
+ *
+ * All of this runs in the single server thread (see server.c), so the
+ * static state (job, seq, shutter_state) needs no locking. The camera
+ * and context are gp_params.camera / gp_params.context.
+ *
+ * JSON is written with JSON_PRINTF (= mg_http_printf_chunk): a function
+ * that gets a connection writes its part of the response as chunks.
+ */
+
 #define _DARWIN_C_SOURCE
 #define _XOPEN_SOURCE 500
 
@@ -163,7 +197,8 @@ static int
 get_path_for_file(const char *folder, const char *name, CameraFileType type, CameraFile *file, char **path)
 {
   unsigned int i, l;
-  char *s = NULL, b[1024];
+  const char *s = NULL;
+  char b[1024];
   time_t t = 0;
   struct tm *tm;
   int hour12;
@@ -381,8 +416,8 @@ get_path_for_file(const char *folder, const char *name, CameraFileType type, Cam
       b[1] = '\0';
     }
 
-    s = *path ? realloc(*path, strlen(*path) + strlen(b) + 1) : malloc(strlen(b) + 1);
-    if (!s)
+    char *np = *path ? realloc(*path, strlen(*path) + strlen(b) + 1) : malloc(strlen(b) + 1);
+    if (!np)
     {
       free(*path);
       *path = NULL;
@@ -390,12 +425,12 @@ get_path_for_file(const char *folder, const char *name, CameraFileType type, Cam
     }
     if (*path)
     {
-      *path = s;
+      *path = np;
       strcat(*path, b);
     }
     else
     {
-      *path = s;
+      *path = np;
       strcpy(*path, b);
     }
   }
@@ -567,6 +602,8 @@ int camera_file_exists(Camera *camera, GPContext *context, const char *folder,
   }
 }
 
+/* CameraFileHandler that reads/writes a file descriptor (used by the
+ * CLI download path of save_file_to_file to test both methods) */
 struct privstr
 {
   int fd;
@@ -645,6 +682,16 @@ static int x_write(void *priv, unsigned char *data, uint64_t *size)
 
 static CameraFileHandler xhandler = {x_size, x_read, x_write};
 
+/*
+ * Download folder/filename from the camera.
+ *  - flags FLAGS_STDOUT: write it to stdout (CLI)
+ *  - webapi TRUE: send the bytes to c (the caller sent the header)
+ *  - otherwise: save it under the CLI file name pattern (--filename),
+ *    keeping the camera's mtime, and run the "download" hook
+ * The file is first read through a temporary file (fd or handler based
+ * CameraFile); with such a file gp_file_get_data_and_size() returns data
+ * the caller has to free.
+ */
 int save_file_to_file(struct mg_connection *c, Camera *camera, GPContext *context, Flags flags,
                       const char *folder, const char *filename,
                       CameraFileType type, int webapi)
@@ -815,7 +862,8 @@ void dissolve_filename(
     const char *folder, const char *filename,
     char **newfolder, char **newfilename)
 {
-  char *nfolder, *s;
+  char *nfolder;
+  const char *s;
 
   s = strrchr(filename, '/');
   if (!s)
@@ -1007,6 +1055,14 @@ timediff_now(struct timeval *target)
          (target->tv_usec - now.tv_usec) / 1000;
 }
 
+/*
+ * Report one new file of a capture as element of the "images" JSON array:
+ * { "info": { name, folder, path, mtime, size, [height, width,] type },
+ *   "download": bool [, "local_folder", "keeping_file_on_camera"] }
+ * filenumber 0 = first element (no leading comma).
+ * download: save the file in the working directory of the server (like
+ * the CLI) and delete it on the camera unless --keep is given.
+ */
 static int
 save_captured_file(struct mg_connection *c, CameraFilePath *path, int download, int filenumber )
 {
@@ -1093,6 +1149,9 @@ save_captured_file(struct mg_connection *c, CameraFilePath *path, int download, 
   return GP_OK;
 }
 
+/* wait up to waittime ms for one camera event; a new file is reported
+ * with save_captured_file() (CLI code, used by capture_generic's
+ * interval / bulb options) */
 static int
 wait_and_handle_event(struct mg_connection *c, long waittime, CameraEventType *type, int download)
 {
@@ -1396,10 +1455,25 @@ static struct
   long open_ms, exposure_ms;          /* bulb, -1 = unknown */
   int released_from;                  /* release */
   long held_ms;                       /* release */
+  int seq;                            /* shot of a sequence */
+  char files[1024];                   /* JSON strings of the new files */
 } job;
 
 static struct mg_connection job_sink; /* output of a job without client */
 static struct mg_mgr *job_mgr = NULL;
+
+static void seq_shot_done(int result, const char *files, long exposure_ms);
+static int seq_in_shot(void);
+
+/* remember a new file of the job (for sequences) */
+static void
+job_note_file(const CameraFilePath *path)
+{
+  size_t len = strlen(job.files);
+  snprintf(job.files + len, sizeof(job.files) - len, "%s\"%s%s%s\"",
+           len > 0 ? "," : "", path->folder,
+           strcmp(path->folder, "/") == 0 ? "" : "/", path->name);
+}
 
 int job_active(void)
 {
@@ -1425,6 +1499,7 @@ job_begin(struct mg_connection *c, int kind)
   job.kind = kind;
   job.result = GP_OK;
   job.open_ms = job.exposure_ms = job.held_ms = -1;
+  job.seq = seq_in_shot();
   gettimeofday(&job.started, NULL);
 
   if (c != NULL)
@@ -1467,6 +1542,12 @@ job_finish(void)
   if (c == &job_sink)
     mg_iobuf_free(&job_sink.send);
   job.kind = JOB_NONE;
+
+  if (job.seq)
+  {
+    job.seq = 0;
+    seq_shot_done(job.result, job.files, job.exposure_ms);
+  }
 }
 
 static void
@@ -1585,7 +1666,9 @@ job_bulb_event(CameraEventType evtype, void *data)
   else if (evtype == GP_EVENT_FILE_ADDED)
   {
     int r = save_captured_file(job_conn(), (CameraFilePath *)data, 0, job.filenumber++);
-    if (r != GP_OK && job.result == GP_OK)
+    if (r == GP_OK)
+      job_note_file((CameraFilePath *)data);
+    else if (job.result == GP_OK)
       job.result = r;
   }
   free(data);
@@ -1678,6 +1761,8 @@ job_step_collect(void)
   if (evtype == GP_EVENT_FILE_ADDED)
   {
     r = save_captured_file(job_conn(), (CameraFilePath *)data, 0, job.filenumber++);
+    if (r == GP_OK)
+      job_note_file((CameraFilePath *)data);
     free(data);
     if (r != GP_OK)
     {
@@ -1697,10 +1782,15 @@ job_step_collect(void)
 /* called from the server main loop: one step of the running job (at most
  * JOB_STEP_MS, except the last part of a bulb exposure), automatic release
  * of a forgotten full press */
+static void seq_step(void);
+
 void job_step(void)
 {
   if (job.kind == JOB_NONE)
   {
+    seq_step();
+    if (job.kind != JOB_NONE)
+      return;
     if (shutter_state == SHUTTER_STATE_FULL && ms_since(&shutter_pressed_at) > shutter_max_hold_ms)
     {
       printf("shutter: automatic release after %ld s (full press without release)\n",
@@ -1718,8 +1808,13 @@ void job_step(void)
 }
 
 /* server stops: end a running job and release the shutter */
+static void seq_end(const char *reason);
+
 void job_shutdown(void)
 {
+  if (seq_active())
+    seq_end("aborted");
+
   if (job.kind == JOB_BULB && job.phase != JOB_PHASE_COLLECT)
   {
     job_bulb_release();
@@ -1738,6 +1833,221 @@ void job_shutdown(void)
   }
 }
 
+/*
+ * Sequences (/api/sequence/...): 'count' images with a pause of 'interval'
+ * between the end of one image and the start of the next. Each image is a
+ * job (trigger-capture, or a bulb exposure of 'bulb_seconds'), started by
+ * seq_step() from the main loop without a client; the camera settings
+ * (Tv, Av, ISO, ...) are set by the client before the start.
+ * The state and the files of all images are kept for /api/sequence/status
+ * until the next start. A stop request ends a pause at once, a running
+ * image is finished first.
+ */
+#define SEQ_IDLE 0
+#define SEQ_WAIT 1 /* pause before the next image */
+#define SEQ_SHOT 2 /* a job is running */
+
+/* the camera may still be busy writing the last image (PTP DeviceBusy) */
+#define SEQ_BUSY_RETRY_MS 500
+#define SEQ_BUSY_RETRIES 30
+/* max. time to wait for the files of a triggered image (Tv up to 30 s) */
+#define SEQ_TRIGGER_TIMEOUT_MS 60000L
+
+static struct
+{
+  int state, count, done, bulb_seconds, retries, stop_requested, result;
+  long interval_ms;
+  struct timeval started, shot_started, next_at, ended;
+  const char *end_reason; /* NULL while running or before the first start */
+  char *shots;            /* JSON array elements */
+  size_t shots_len, shots_size;
+} seq;
+
+int seq_active(void)
+{
+  return seq.state != SEQ_IDLE;
+}
+
+static int
+seq_in_shot(void)
+{
+  return seq.state == SEQ_SHOT;
+}
+
+static void
+seq_append(const char *fmt, ...)
+{
+  va_list ap;
+  int n;
+
+  for (;;)
+  {
+    size_t room = seq.shots_size - seq.shots_len;
+    va_start(ap, fmt);
+    n = vsnprintf(seq.shots ? seq.shots + seq.shots_len : NULL, seq.shots ? room : 0, fmt, ap);
+    va_end(ap);
+    if (n < 0)
+      return;
+    if (seq.shots != NULL && (size_t)n < room)
+    {
+      seq.shots_len += n;
+      return;
+    }
+    {
+      size_t size = seq.shots_size + n + 4096;
+      char *b = realloc(seq.shots, size);
+      if (b == NULL)
+        return;
+      seq.shots = b;
+      seq.shots_size = size;
+    }
+  }
+}
+
+static void
+seq_end(const char *reason)
+{
+  seq.state = SEQ_IDLE;
+  seq.end_reason = reason;
+  gettimeofday(&seq.ended, NULL);
+  printf("sequence: %s after %d / %d images\n", reason, seq.done, seq.count);
+  fflush(stdout);
+}
+
+int seq_start(int count, long interval_ms, int bulb_seconds)
+{
+  if (seq_active() || job_active() || shutter_state == SHUTTER_STATE_FULL)
+    return GP_ERROR_CAMERA_BUSY;
+
+  free(seq.shots);
+  memset(&seq, 0, sizeof(seq));
+  seq.count = count;
+  seq.interval_ms = interval_ms;
+  seq.bulb_seconds = bulb_seconds;
+  seq.result = GP_OK;
+  gettimeofday(&seq.started, NULL);
+  seq.next_at = seq.started; /* first image at once */
+  seq.state = SEQ_WAIT;
+
+  if (shutter_state == SHUTTER_STATE_HALF)
+  {
+    set_remote_release("Release Half");
+    shutter_state = SHUTTER_STATE_RELEASED;
+  }
+
+  printf("sequence: %d images, pause %ld ms, %s\n", count, interval_ms,
+         bulb_seconds > 0 ? "bulb" : "trigger");
+  fflush(stdout);
+  return GP_OK;
+}
+
+void seq_stop(void)
+{
+  if (seq.state == SEQ_WAIT)
+    seq_end("aborted");
+  else if (seq.state == SEQ_SHOT)
+    seq.stop_requested = TRUE;
+}
+
+/* called by job_finish() for the job of an image */
+static void
+seq_shot_done(int result, const char *files, long exposure_ms)
+{
+  if (result == GP_ERROR_CAMERA_BUSY && files[0] == 0 &&
+      seq.retries < SEQ_BUSY_RETRIES && !seq.stop_requested)
+  {
+    /* camera still busy with the last image: try again soon */
+    seq.retries++;
+    seq.state = SEQ_WAIT;
+    gettimeofday(&seq.next_at, NULL);
+    timeval_add_ms(&seq.next_at, SEQ_BUSY_RETRY_MS);
+    return;
+  }
+
+  seq.retries = 0;
+  seq.done++;
+  seq_append("%s{\"index\":%d,\"started_ms\":%ld,\"duration_ms\":%ld,\"files\":[%s]",
+             seq.done > 1 ? "," : "", seq.done,
+             -timediff_now(&seq.started) - ms_since(&seq.shot_started),
+             ms_since(&seq.shot_started), files);
+  if (exposure_ms >= 0)
+    seq_append(",\"exposure_ms\":%ld", exposure_ms);
+  seq_append(",\"return_code\":%d}", result);
+
+  if (result != GP_OK)
+  {
+    seq.result = result;
+    seq_end("error");
+  }
+  else if (seq.done >= seq.count)
+    seq_end("done");
+  else if (seq.stop_requested)
+    seq_end("aborted");
+  else
+  {
+    seq.state = SEQ_WAIT;
+    gettimeofday(&seq.next_at, NULL);
+    timeval_add_ms(&seq.next_at, seq.interval_ms);
+  }
+}
+
+static void
+seq_step(void)
+{
+  if (seq.state != SEQ_WAIT || timediff_now(&seq.next_at) > 0)
+    return;
+
+  if (seq.retries == 0)
+    gettimeofday(&seq.shot_started, NULL);
+  seq.state = SEQ_SHOT; /* job_begin() marks the job as image of the sequence */
+  if (seq.bulb_seconds > 0)
+    job_start_bulb(NULL, seq.bulb_seconds);
+  else
+    job_start_trigger(NULL, SEQ_TRIGGER_TIMEOUT_MS);
+}
+
+/* ms until the next image, -1 if none is pending */
+long seq_next_ms(void)
+{
+  long ms;
+
+  if (seq.state != SEQ_WAIT)
+    return -1;
+  ms = timediff_now(&seq.next_at);
+  return ms > 0 ? ms : 0;
+}
+
+void seq_print_status(struct mg_connection *c)
+{
+  static const char *phases[] = {"idle", "wait", "shot"};
+  long elapsed = seq.started.tv_sec == 0 ? 0
+                 : (seq_active() ? ms_since(&seq.started)
+                                 : (seq.ended.tv_sec - seq.started.tv_sec) * 1000L +
+                                       (seq.ended.tv_usec - seq.started.tv_usec) / 1000L);
+
+  JSON_PRINTF(c, "{\"running\":%s,\"phase\":\"%s\",", seq_active() ? "true" : "false", phases[seq.state]);
+  if (seq.end_reason != NULL)
+    JSON_PRINTF(c, "\"end\":\"%s\",", seq.end_reason);
+  else
+    JSON_PRINTF(c, "\"end\":null,");
+  JSON_PRINTF(c, "\"count\":%d,\"done\":%d,\"interval_ms\":%ld,\"bulb_seconds\":%d,"
+                 "\"stop_requested\":%s,\"elapsed_ms\":%ld,\"next_image_in_ms\":%ld,\"shots\":[",
+              seq.count, seq.done, seq.interval_ms, seq.bulb_seconds,
+              seq.stop_requested ? "true" : "false", elapsed, seq_next_ms());
+  if (seq.shots_len > 0)
+    mg_http_write_chunk(c, seq.shots, seq.shots_len);
+  JSON_PRINTF(c, "],\"return_code\":%d}\n", seq.result);
+}
+
+/*
+ * capture-image / capture-image-download: synchronous capture (blocks the
+ * server for the capture, ~2-5 s). Drops stale events first, captures with
+ * gp_camera_capture() (or trigger + events for the CLI interval/bulb
+ * options), reports the file(s) and then collects further files (RAW +
+ * JPEG = two files) for at most 3 s, ending 1 s after the last one.
+ * Prints the elements of the "images" array; the caller writes the array
+ * brackets and return_code / error_message (capture_response_end()).
+ */
 int capture_generic(struct mg_connection *c, CameraCaptureType type, const char __unused__ *name, int download)
 {
   CameraFilePath path;
@@ -1865,18 +2175,7 @@ int capture_generic(struct mg_connection *c, CameraCaptureType type, const char 
       {
         printf("(%s:%d) result=%d\n", __FILE__, __LINE__, result);
         cli_error_print(_("Could not capture."));
-        if ((result == GP_ERROR_NOT_SUPPORTED) ||
-            (result == GP_ERROR_NO_MEMORY) ||
-            (result == GP_ERROR_CANCEL) ||
-            (result == GP_ERROR_NO_SPACE) ||
-            (result == GP_ERROR_IO_USB_CLAIM) ||
-            (result == GP_ERROR_IO_LOCK) ||
-            (result == GP_ERROR_CAMERA_BUSY) ||
-            (result == GP_ERROR_OS_FAILURE) ||
-            (result == -2))
-
-          JSON_PRINTF(c, "\"error_message\": \"Could not capture.\",");
-
+        /* the caller adds the error message after the "images" array */
         return (result);
       }
     }
@@ -2003,6 +2302,12 @@ thread_cleanup_func(void *data)
   free(td);
 }
 
+/*
+ * Camera driver timeouts (gp_camera_set_timeout_funcs): some drivers ask
+ * to call a function regularly (e.g. keep-alive). The CLI starts a thread
+ * per request that calls it every 'timeout' seconds until it is stopped.
+ * Not used by the Canon EOS (ptp2) driver.
+ */
 static void *
 thread_func(void *data)
 {
@@ -2133,6 +2438,7 @@ typedef enum
   ARG_SERVER,
   ARG_SERVER_URL,
   ARG_AUTH_ENABLED,
+  ARG_AUTH_DISABLED,
   ARG_AUTH_USER,
   ARG_AUTH_PASSWORD,
   ARG_HTML_ROOT,
@@ -2381,6 +2687,10 @@ cb_arg_run(poptContext __unused__ ctx,
     webcfg.auth_enabled = TRUE;
     break;
 
+  case ARG_AUTH_DISABLED:
+    webcfg.auth_enabled = FALSE;
+    break;
+
   case ARG_AUTH_USER:
     strncpy(webcfg.auth_user, arg, WEBCFG_STR_LEN);
     webcfg.auth_user[WEBCFG_STR_LEN] = 0;
@@ -2534,7 +2844,12 @@ int main(int argc, char **argv, char **envp)
   poptContext ctx;
   int i, help_option_given = 0;
   int usage_option_given = 0;
+  int server_mode = 0;
   char *debug_logfile_name = NULL, *debug_loglevel = NULL;
+
+  for (i = 1; i < argc; i++)
+    if (strcmp(argv[i], "--server") == 0)
+      server_mode = 1;
 
   const struct poptOption generalOptions[] = {
       GPHOTO2_POPT_CALLBACK{"help", '?', POPT_ARG_NONE, (void *)&help_option_given, ARG_HELP,
@@ -2609,6 +2924,8 @@ int main(int argc, char **argv, char **envp)
        N_("Server URL - e.g http://0.0.0.0:8866"), NULL},
       {"auth-enabled", '\0', POPT_ARG_NONE, NULL, ARG_AUTH_ENABLED,
        N_("api authentication enabled"), NULL},
+      {"auth-disabled", '\0', POPT_ARG_NONE, NULL, ARG_AUTH_DISABLED,
+       N_("api authentication disabled"), NULL},
       {"auth-user", '\0', POPT_ARG_STRING, NULL, ARG_AUTH_USER,
        N_("api user"), NULL},
       {"auth-password", '\0', POPT_ARG_STRING, NULL, ARG_AUTH_PASSWORD,
@@ -2782,6 +3099,7 @@ int main(int argc, char **argv, char **envp)
   CHECK_OPT(ARG_SERVER);
   CHECK_OPT(ARG_SERVER_URL);
   CHECK_OPT(ARG_AUTH_ENABLED);
+  CHECK_OPT(ARG_AUTH_DISABLED);
   CHECK_OPT(ARG_AUTH_USER);
   CHECK_OPT(ARG_AUTH_PASSWORD);
   CHECK_OPT(ARG_HTML_ROOT);
@@ -2863,7 +3181,13 @@ int main(int argc, char **argv, char **envp)
       if (gp_setting_get("gphoto2", "port", buf) >= 0)
         action_camera_set_port(&gp_params, buf);
       ret = gp_camera_init(gp_params.camera, gp_params.context);
-      if (ret != GP_OK)
+      if (ret != GP_OK && server_mode)
+      {
+        /* the server waits for a camera and connects it when it appears */
+        fprintf(stderr, "No camera detected, the server waits for one.\n");
+        gp_camera_exit(gp_params.camera, gp_params.context);
+      }
+      else if (ret != GP_OK)
       {
         if (ret == GP_ERROR_BAD_PARAMETERS)
           ret = -2000;

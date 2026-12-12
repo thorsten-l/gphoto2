@@ -17,6 +17,51 @@
  * Boston, MA  02110-1301  USA
  */
 
+/*
+ * server.c - the HTTP side of gphoto2-webapi
+ *
+ * gphoto2-webapi is the gphoto2 command line tool with an embedded
+ * mongoose HTTP server. "--server" (the last option) calls webapi_server(),
+ * which runs until /api/server/shutdown or SIGINT/SIGTERM.
+ *
+ * Contents of this file, top to bottom:
+ *
+ *  - helpers: http_match_uri() (mongoose glob match on the URI), the
+ *    chunked JSON response macros MG_HTTP_CHUNK_START / _END, http_200(),
+ *    camera_busy() (409 answer), parse_seconds_ms(), capture_response_end()
+ *  - authentication: session token, auth_ok()
+ *  - camera connection: camera_connect(), camera_check() (reconnect)
+ *  - version, file list and preview handlers
+ *  - capture-movie: MJPEG streams served from the main loop
+ *    (stream_movie_frames())
+ *  - handle_event(): the request router, one "else if" per API call
+ *  - fn(): mongoose event handler wrapper (keep-alive fix, see there)
+ *  - config file: $HOME/.gphoto/webapi.config
+ *  - webapi_server(): the main loop
+ *
+ * Threading: everything runs in one thread. The main loop is
+ *
+ *     mg_mgr_poll()          handle network events, call fn() per request
+ *     job_step()             advance a long running capture / a sequence
+ *     stream_movie_frames()  send one live view frame to the open streams
+ *     camera_check()         notice a lost camera, connect a new one
+ *
+ * Requests are answered one after the other; a handler that talks to the
+ * camera blocks all others while it runs. Long running captures therefore
+ * run as "jobs" (gphoto2-webapi.c), which wait for the camera in short
+ * steps between the polls.
+ *
+ * Responses: most handlers answer with a chunked JSON response
+ * (MG_HTTP_CHUNK_START, JSON_PRINTF / mg_http_printf_chunk, then
+ * MG_HTTP_CHUNK_END = empty last chunk); binary data (images, files) is
+ * sent with a Content-Length header. Every response carries
+ * "Access-Control-Allow-Origin: *".
+ *
+ * Connection markers in c->data[0] (mongoose's per connection scratch
+ * space): 'M' = capture-movie stream (struct movie_state), 'J' = response
+ * of a running job. See fn() for why they matter.
+ */
+
 #define _DARWIN_C_SOURCE
 #define _GNU_SOURCE
 
@@ -136,6 +181,8 @@ static const char *content_type_text_html = "Content-Type: text/html\r\n";
 #define BULB_MAX_SECONDS 240
 
 
+/* complete response { "return_code": ret } (HTTP 200, also for errors:
+ * the gphoto2 result is in return_code) */
 static void
 http_200(struct mg_connection *c, int ret)
 {
@@ -155,7 +202,9 @@ camera_busy(struct mg_connection *c, int shutter_open_too)
 {
   const char *why = NULL;
 
-  if (job_active())
+  if (seq_active())
+    why = "a sequence is running";
+  else if (job_active())
     why = "another capture is running";
   else if (shutter_open_too && shutter_get_state() == SHUTTER_STATE_FULL)
     why = "the shutter is pressed (full press), release it first";
@@ -169,6 +218,230 @@ camera_busy(struct mg_connection *c, int shutter_open_too)
   return TRUE;
 }
 
+/*
+ * Authentication (auth_enabled): every /api call needs HTTP Basic auth with
+ * auth_user/auth_password, or the session token of /api/auth/token as
+ * "Authorization: Bearer <token>" or as query parameter "token=<token>"
+ * (for <img src> and links, which can not send a header). The token is
+ * random and valid until the server stops.
+ */
+static char auth_token[33];
+
+static void
+auth_token_init(void)
+{
+  unsigned char r[16];
+  int i;
+
+  mg_random(r, sizeof(r));
+  for (i = 0; i < 16; i++)
+    snprintf(auth_token + 2 * i, 3, "%02x", r[i]);
+}
+
+/* constant time compare (does not tell how many characters matched) */
+static int
+secret_equal(const char *a, size_t alen, const char *b)
+{
+  size_t blen = strlen(b), i;
+  unsigned char diff = (alen != blen);
+
+  for (i = 0; i < alen; i++)
+    diff |= (unsigned char)a[i] ^ (unsigned char)b[blen ? i % blen : 0];
+  return blen > 0 && diff == 0;
+}
+
+static int
+auth_ok(struct mg_http_message *hm)
+{
+  char user[WEBCFG_STR_LEN + 1], pass[WEBCFG_STR_LEN + 1], token[64];
+  struct mg_str *h = mg_http_get_header(hm, "Authorization");
+
+  if (h != NULL && h->len > 7 && strncasecmp(h->buf, "Bearer ", 7) == 0)
+    return secret_equal(h->buf + 7, h->len - 7, auth_token);
+
+  if (mg_http_get_var(&hm->query, "token", token, sizeof(token)) > 0)
+    return secret_equal(token, strlen(token), auth_token);
+
+  user[0] = pass[0] = 0;
+  mg_http_creds(hm, user, sizeof(user), pass, sizeof(pass));
+  return secret_equal(user, strlen(user), webcfg.auth_user) &&
+         secret_equal(pass, strlen(pass), webcfg.auth_password);
+}
+
+/*
+ * Camera connection: the server starts without a camera and notices when
+ * the camera is switched off or unplugged (I/O errors). While idle it
+ * checks the camera every CAMERA_CHECK_MS; a lost camera is searched again
+ * (auto detection, the USB device number changes when it is plugged in
+ * again). A camera given with a fixed non-USB port (--port) is just
+ * initialized again.
+ */
+#define CAMERA_CHECK_MS 3000
+
+static int camera_connected = FALSE;
+static int camera_fixed_port = FALSE;
+static unsigned long camera_check_at = 0;
+
+static int
+camera_lost_error(int r)
+{
+  return r == GP_ERROR_IO || r == GP_ERROR_TIMEOUT || r == GP_ERROR_MODEL_NOT_FOUND ||
+         (r <= GP_ERROR_IO_SUPPORTED_SERIAL && r >= GP_ERROR_IO_LOCK);
+}
+
+static int
+camera_connect(void)
+{
+  CameraList *list = NULL;
+  const char *model = NULL, *path = NULL;
+  int r;
+
+  gp_camera_exit(p->camera, p->context);
+
+  if (!camera_fixed_port)
+  {
+    /* reload the port list: it holds the USB devices present at loading */
+    if (p->portinfo_list != NULL)
+    {
+      gp_port_info_list_free(p->portinfo_list);
+      p->portinfo_list = NULL;
+    }
+    _get_portinfo_list(p);
+    if (p->portinfo_list == NULL)
+      return GP_ERROR;
+
+    CR(gp_list_new(&list));
+    r = gp_abilities_list_detect(gp_params_abilities_list(p), p->portinfo_list, list, p->context);
+    if (r >= GP_OK && gp_list_count(list) > 0)
+    {
+      gp_list_get_name(list, 0, &model);
+      gp_list_get_value(list, 0, &path);
+      r = action_camera_set_model(p, model);
+      if (r == GP_OK)
+        r = action_camera_set_port(p, path);
+    }
+    else if (r >= GP_OK)
+      r = GP_ERROR_MODEL_NOT_FOUND;
+    gp_list_free(list);
+    if (r != GP_OK)
+      return r;
+  }
+
+  return gp_camera_init(p->camera, p->context);
+}
+
+static void
+camera_print_info(struct mg_connection *c)
+{
+  CameraAbilities a;
+  GPPortInfo info;
+  char *path = "";
+
+  memset(&a, 0, sizeof(a));
+  gp_camera_get_abilities(p->camera, &a);
+  if (gp_camera_get_port_info(p->camera, &info) == GP_OK)
+    gp_port_info_get_path(info, &path);
+  JSON_PRINTF(c, "\"connected\":%s,\"model\":\"%s\",\"port\":\"%s\"",
+              camera_connected ? "true" : "false", camera_connected ? a.model : "",
+              camera_connected ? path : "");
+}
+
+/* called from the main loop: notice a lost camera, connect a new one */
+static void
+camera_check(int streams)
+{
+  unsigned long now = mg_millis();
+  int r;
+
+  if (now < camera_check_at)
+    return;
+  camera_check_at = now + CAMERA_CHECK_MS;
+
+  if (job_active() || seq_active() || shutter_get_state() != SHUTTER_STATE_RELEASED || streams > 0)
+    return;
+
+  if (camera_connected)
+  {
+    CameraEventType evtype = GP_EVENT_UNKNOWN;
+    void *data = NULL;
+
+    r = gp_camera_wait_for_event(p->camera, 1, &evtype, &data, p->context);
+    free(data);
+    if (r >= GP_OK || r == GP_ERROR_NOT_SUPPORTED || !camera_lost_error(r))
+      return;
+
+    printf("camera: lost (%s), searching ...\n", gp_result_as_string(r));
+    fflush(stdout);
+    camera_connected = FALSE;
+  }
+
+  r = camera_connect();
+  if (r == GP_OK)
+  {
+    CameraAbilities a;
+    gp_camera_get_abilities(p->camera, &a);
+    printf("camera: connected %s\n", a.model);
+    fflush(stdout);
+    camera_connected = TRUE;
+  }
+  else
+  {
+    gp_camera_exit(p->camera, p->context); /* try again next time */
+  }
+}
+
+/* "1.5" -> 1500: seconds with an optional fraction, independent of the
+ * locale (atof() expects a decimal comma in e.g. a German locale);
+ * -1 if invalid */
+static long
+parse_seconds_ms(const char *value)
+{
+  long ms = 0, scale = 100;
+  const char *v = value;
+
+  if (*v < '0' || *v > '9')
+    return -1;
+  for (; *v >= '0' && *v <= '9'; v++)
+  {
+    ms = ms * 10 + (*v - '0');
+    if (ms > 100000000L)
+      return -1;
+  }
+  ms *= 1000;
+  if (*v == '.' || *v == ',')
+  {
+    for (v++; *v >= '0' && *v <= '9'; v++, scale /= 10)
+      ms += (*v - '0') * scale;
+  }
+  return *v == 0 ? ms : -1;
+}
+
+/* end of a capture response: the "images" array is open; on an error add
+ * the libgphoto2 error text */
+static void
+capture_response_end(struct mg_connection *c, int ret)
+{
+  mg_http_printf_chunk(c, "]");
+  if (ret != GP_OK)
+  {
+    char msg[256];
+    const char *e = gp_result_as_string(ret);
+    size_t i, n = 0;
+
+    for (i = 0; e[i] != 0 && n < sizeof(msg) - 2; i++)
+    {
+      if (e[i] == '"' || e[i] == '\\')
+        msg[n++] = '\\';
+      msg[n++] = (e[i] == '\n' || e[i] == '\t') ? ' ' : e[i];
+    }
+    msg[n] = 0;
+    mg_http_printf_chunk(c, ",\"error_message\":\"%s\"", msg);
+  }
+  mg_http_printf_chunk(c, ",\"return_code\":%d}\n", ret);
+}
+
+/* /api/version (and "/" without --html-root): the server version and the
+ * versions of gphoto2, libgphoto2, libgphoto2_port and mongoose */
 static int
 server_http_version(struct mg_connection *c)
 {
@@ -208,6 +481,9 @@ server_http_version(struct mg_connection *c)
   return 0;
 }
 
+/* /api/file/list/<folder>: folders (isFolder true) and files of a camera
+ * folder; prints the members "path", "files", "entries" of the JSON
+ * object, the caller adds "return_code" */
 static int list_files(struct mg_connection *c, const char *path)
 {
   CameraList *list;
@@ -241,6 +517,8 @@ static int list_files(struct mg_connection *c, const char *path)
   return GP_OK;
 }
 
+/* /api/show-preview: one live view image as complete image/jpeg response;
+ * on an error nothing is sent (the caller answers with the result) */
 static int
 show_preview(struct mg_connection *c)
 {
@@ -286,6 +564,29 @@ show_preview(struct mg_connection *c)
 /* close the streams after this many failed frames in a row (~5 s) */
 #define MOVIE_MAX_ERRORS 25
 
+/* per stream (c->data, see capture-movie): 'M', max. frames per second
+ * (0 = as fast as possible) and the time of the last frame */
+struct movie_state
+{
+  char tag;
+  unsigned char fps;
+  uint64_t last_ms;
+};
+
+/* ms until the stream c wants its next frame (<= 0: now) */
+static long
+movie_due_ms(struct mg_connection *c, uint64_t now)
+{
+  struct movie_state *m = (struct movie_state *)c->data;
+
+  if (m->fps == 0 || m->last_ms == 0)
+    return 0;
+  return (long)(m->last_ms + 1000 / m->fps) - (long)now;
+}
+
+/* ms until the next frame of any stream, for the main loop (-1: none) */
+static long movie_wait_ms = -1;
+
 static void close_movie_streams(struct mg_mgr *mgr, struct mg_connection *except, int *closed)
 {
   struct mg_connection *s;
@@ -311,21 +612,26 @@ static int stream_movie_frames(struct mg_mgr *mgr)
   const char *data = NULL;
   unsigned long int size = 0;
   int streams = 0, ready = 0;
+  uint64_t now = mg_millis();
 
+  movie_wait_ms = -1;
   for (c = mgr->conns; c != NULL; c = c->next)
   {
     if (c->data[0] == 'M' && !c->is_closing && !c->is_draining)
     {
+      long due = movie_due_ms(c, now);
       streams++;
-      if (c->send.len < MOVIE_MAX_QUEUED)
+      if (c->send.len < MOVIE_MAX_QUEUED && due <= 0)
         ready++;
+      else if (due > 0 && (movie_wait_ms < 0 || due < movie_wait_ms))
+        movie_wait_ms = due;
     }
   }
 
   if (ready == 0)
     return streams;
 
-  if (job_active() || shutter_get_state() == SHUTTER_STATE_FULL)
+  if (job_active() || seq_active() || shutter_get_state() == SHUTTER_STATE_FULL)
     return 0;
 
   if (file == NULL && gp_file_new(&file) != GP_OK)
@@ -346,10 +652,13 @@ static int stream_movie_frames(struct mg_mgr *mgr)
   }
   errors = 0;
 
+  now = mg_millis();
   for (c = mgr->conns; c != NULL; c = c->next)
   {
-    if (c->data[0] == 'M' && !c->is_closing && !c->is_draining && c->send.len < MOVIE_MAX_QUEUED)
+    if (c->data[0] == 'M' && !c->is_closing && !c->is_draining && c->send.len < MOVIE_MAX_QUEUED &&
+        movie_due_ms(c, now) <= 0)
     {
+      ((struct movie_state *)c->data)->last_ms = now;
       mg_printf(c, "--" MOVIE_BOUNDARY "\r\nContent-Type: image/jpeg\r\nContent-Length: %lu\r\n\r\n", size);
       mg_send(c, data, size);
       mg_send(c, "\r\n", 2);
@@ -359,6 +668,18 @@ static int stream_movie_frames(struct mg_mgr *mgr)
   return streams;
 }
 
+/*
+ * The request router: called by fn() for every mongoose event; handles
+ * MG_EV_HTTP_MSG (a complete HTTP request).
+ *
+ * Order: CORS preflight (OPTIONS) -> "/" without web root -> authentication
+ * of /api/... -> one "else if" per API call (see README_WEBAPI_SERVER.md)
+ * -> static files of --html-root -> 404.
+ *
+ * Every handler must either complete its response here, or mark the
+ * connection ('M' stream, 'J' job) and complete it later from the main
+ * loop - see fn().
+ */
 static void
 handle_event(struct mg_connection *c, int ev, void *ev_data)
 {
@@ -366,31 +687,130 @@ handle_event(struct mg_connection *c, int ev, void *ev_data)
   {
     struct mg_http_message *hm = (struct mg_http_message *)ev_data;
 
+    /* CORS preflight: a browser asks before it sends "Authorization" */
+    if (mg_strcmp(hm->method, mg_str("OPTIONS")) == 0)
+    {
+      mg_printf(c, "HTTP/1.1 204 No Content\r\n"
+                   "Access-Control-Allow-Origin: *\r\n"
+                   "Access-Control-Allow-Methods: GET, OPTIONS\r\n"
+                   "Access-Control-Allow-Headers: Authorization\r\n"
+                   "Access-Control-Max-Age: 86400\r\n"
+                   "Content-Length: 0\r\n\r\n");
+      return;
+    }
+
     if ( webcfg.html_root[0] == 0 && http_match_uri(hm, "/"))
     {
       server_http_version(c);
       return;
     }
 
-    if (webcfg.auth_enabled)
+    if (webcfg.auth_enabled && http_match_uri(hm, "/api/#") && !auth_ok(hm))
     {
-      char remote_user[WEBCFG_STR_LEN + 1], password[WEBCFG_STR_LEN + 1];
-      remote_user[0] = 0;
-      password[0] = 0;
+      const char *body = "{\"error_message\":\"authentication required\",\"return_code\":-1}\n";
+      mg_printf(c, "HTTP/1.1 401 Unauthorized\r\n"
+                   "WWW-Authenticate: Basic realm=\"gphoto2-webapi\"\r\n"
+                   "Access-Control-Allow-Origin: *\r\n"
+                   "Content-Type: application/json\r\n"
+                   "Content-Length: %d\r\n\r\n%s", (int)strlen(body), body);
+      return;
+    }
 
-      mg_http_creds(hm, remote_user, sizeof(remote_user), password, sizeof(password));
+    if (http_match_uri(hm, "/api/auth/token"))
+    {
+      /* auth enabled: the session token; disabled: no token needed */
+      MG_HTTP_CHUNK_START;
+      mg_http_printf_chunk(c, "{\"auth_enabled\":%s,\"token\":\"%s\",\"return_code\":0}\n",
+                           webcfg.auth_enabled ? "true" : "false",
+                           webcfg.auth_enabled ? auth_token : "");
+      MG_HTTP_CHUNK_END;
+    }
 
-      if (http_match_uri(hm, "/api/#"))
+    else if (http_match_uri(hm, "/api/camera/status"))
+    {
+      MG_HTTP_CHUNK_START;
+      mg_http_printf_chunk(c, "{");
+      camera_print_info(c);
+      mg_http_printf_chunk(c, ",\"return_code\":0}\n");
+      MG_HTTP_CHUNK_END;
+    }
+
+    else if (http_match_uri(hm, "/api/sequence/start"))
+    {
+      /* ?count=<1..9999>&interval=<pause s, 0..86400>[&bulb=<1..BULB_MAX_SECONDS>] */
+      char value[16];
+      int count = 0, bulb = 0;
+      long interval_ms = 0;
+
+      if (mg_http_get_var(&hm->query, "count", value, sizeof(value)) > 0)
+        count = atoi(value);
+      if (mg_http_get_var(&hm->query, "interval", value, sizeof(value)) > 0)
+        interval_ms = parse_seconds_ms(value);
+      if (mg_http_get_var(&hm->query, "bulb", value, sizeof(value)) > 0)
+        bulb = atoi(value);
+
+      if (count < 1 || count > 9999 || interval_ms < 0 || interval_ms > 86400000L || bulb < 0 || bulb > BULB_MAX_SECONDS)
       {
-        if (remote_user[0] == 0 || strncmp(remote_user, webcfg.auth_user, WEBCFG_STR_LEN) != 0 || password[0] == 0 || strncmp(password, webcfg.auth_password, WEBCFG_STR_LEN) != 0)
-        {
-          mg_printf(c, "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"gphoto2-webapi\"\r\nContent-Length: 0\r\n\r\n");
-          return;
-        }
+        mg_http_reply(c, 400, content_type_application_json,
+                      "{\"error_message\":\"count 1..9999, interval 0..86400 s, bulb 0..%d s\",\"return_code\":%d}\n",
+                      BULB_MAX_SECONDS, GP_ERROR_BAD_PARAMETERS);
+      }
+      else if (camera_busy(c, TRUE))
+      {
+      }
+      else if (bulb > 0 && !bulb_mode_active())
+      {
+        mg_http_reply(c, 409, content_type_application_json,
+                      "{\"error_message\":\"shutter speed is not set to Bulb (mode M)\",\"return_code\":%d}\n",
+                      GP_ERROR_BAD_PARAMETERS);
+      }
+      else
+      {
+        http_200(c, seq_start(count, interval_ms, bulb));
       }
     }
 
-    if (http_match_uri(hm, "/api/version"))
+    else if (http_match_uri(hm, "/api/sequence/stop"))
+    {
+      seq_stop();
+      MG_HTTP_CHUNK_START;
+      seq_print_status(c);
+      MG_HTTP_CHUNK_END;
+    }
+
+    else if (http_match_uri(hm, "/api/sequence/status"))
+    {
+      MG_HTTP_CHUNK_START;
+      seq_print_status(c);
+      MG_HTTP_CHUNK_END;
+    }
+
+    else if (http_match_uri(hm, "/api/config/get-multi"))
+    {
+      /* ?paths=<path>,<path>,...: several config/get in one request */
+      char paths[2048], *name, *next;
+      int n = 0;
+
+      paths[0] = 0;
+      mg_http_get_var(&hm->query, "paths", paths, sizeof(paths));
+
+      MG_HTTP_CHUNK_START;
+      mg_http_printf_chunk(c, "{\"results\":[");
+      for (name = paths; name != NULL && *name != 0; name = next)
+      {
+        next = strchr(name, ',');
+        if (next != NULL)
+          *next++ = 0;
+        if (*name == 0)
+          continue;
+        mg_http_printf_chunk(c, "%s{ \"path\": \"%s\"", n++ > 0 ? "," : "", name);
+        mg_http_printf_chunk(c, ",\"return_code\":%d}", get_config_action(c, p, name));
+      }
+      mg_http_printf_chunk(c, "],\"return_code\":%d}\n", n > 0 ? GP_OK : GP_ERROR_BAD_PARAMETERS);
+      MG_HTTP_CHUNK_END;
+    }
+
+    else if (http_match_uri(hm, "/api/version"))
     {
       server_http_version(c);
     }
@@ -575,7 +995,7 @@ handle_event(struct mg_connection *c, int ev, void *ev_data)
         return;
       MG_HTTP_CHUNK_START;
       mg_http_printf_chunk(c, "{ \"images\":[");
-      mg_http_printf_chunk(c, "],\"return_code\":%d}\n", capture_generic(c, GP_CAPTURE_IMAGE, NULL, 0));
+      capture_response_end(c, capture_generic(c, GP_CAPTURE_IMAGE, NULL, 0));
       MG_HTTP_CHUNK_END;
     }
 
@@ -585,7 +1005,7 @@ handle_event(struct mg_connection *c, int ev, void *ev_data)
         return;
       MG_HTTP_CHUNK_START;
       mg_http_printf_chunk(c, "{ \"images\":[");
-      mg_http_printf_chunk(c, "],\"return_code\":%d}\n", capture_generic(c, GP_CAPTURE_IMAGE, NULL, 1));
+      capture_response_end(c, capture_generic(c, GP_CAPTURE_IMAGE, NULL, 1));
       MG_HTTP_CHUNK_END;
     }
 
@@ -605,8 +1025,17 @@ handle_event(struct mg_connection *c, int ev, void *ev_data)
 
     else if (http_match_uri(hm, "/api/capture-movie"))
     {
-      /* frames are sent by stream_movie_frames() from the main loop */
-      c->data[0] = 'M';
+      /* frames are sent by stream_movie_frames() from the main loop;
+       * optional ?fps=<1..60>: max. frames per second (default: all) */
+      struct movie_state *m = (struct movie_state *)c->data;
+      char value[16];
+      int fps = 0;
+
+      if (mg_http_get_var(&hm->query, "fps", value, sizeof(value)) > 0)
+        fps = atoi(value);
+      memset(m, 0, sizeof(*m));
+      m->tag = 'M';
+      m->fps = (unsigned char)(fps < 0 ? 0 : (fps > 60 ? 60 : fps));
 
       mg_printf(c, "%s", "HTTP/1.1 200 OK\r\n"
                          "Access-Control-Allow-Origin: *\r\n"
@@ -812,6 +1241,14 @@ fn(struct mg_connection *c, int ev, void *ev_data)
 #define CFG_HTML_ROOT "html_root="
 #define ISIZEOF(x) ((int)sizeof(x) - 1)
 
+/* ------------------------------------------------------------------
+ * config file $HOME/.gphoto/webapi.config: one "key=value" per line
+ * (server_url, auth_enabled, auth_user, auth_password base64, html_root).
+ * Read before the command line options are parsed, written when the
+ * server starts - so options given once are kept for the next start.
+ */
+
+/* remove trailing white space (in place) */
 static char *rtrim(char *s)
 {
   char *back = s + strlen(s);
@@ -821,6 +1258,7 @@ static char *rtrim(char *s)
   return s;
 }
 
+/* $HOME/.gphoto */
 static void get_cfgfolder(char *cfgname)
 {
   strcpy(cfgname, getenv("HOME"));
@@ -828,6 +1266,7 @@ static void get_cfgfolder(char *cfgname)
   strcat(cfgname, CFG_FOLDER);
 }
 
+/* $HOME/.gphoto/webapi.config */
 static void get_cfgname(char *cfgname)
 {
   get_cfgfolder(cfgname);
@@ -835,6 +1274,7 @@ static void get_cfgname(char *cfgname)
   strcat(cfgname, CFG_FILENAME);
 }
 
+/* write the settings in config file format to out */
 static void webcfg_print_config(FILE *out)
 {
   char cfgbuffer[256];
@@ -846,6 +1286,7 @@ static void webcfg_print_config(FILE *out)
   fprintf(out, CFG_HTML_ROOT "%s\n", webcfg.html_root);
 }
 
+/* write $HOME/.gphoto/webapi.config (creates $HOME/.gphoto) */
 static void webcfg_write_config()
 {
   char cfgname[256];
@@ -862,6 +1303,7 @@ static void webcfg_write_config()
   fclose(cfgfile);
 }
 
+/* read $HOME/.gphoto/webapi.config if it exists; unknown keys are ignored */
 static void webcfg_read_config()
 {
   char cfgname[256];
@@ -943,6 +1385,15 @@ server_stop_signal(int sig)
   signal(sig, SIG_DFL);
 }
 
+/*
+ * --server: run the HTTP server until /api/server/shutdown or a signal.
+ *
+ * Start: write the config file, listen on webcfg.server_url, create the
+ * session token, connect the camera (or wait for one). Then the main loop
+ * (see the top of this file). At the end a running job / sequence is ended
+ * and a pressed shutter released (job_shutdown()), so the camera is left
+ * in a clean state.
+ */
 int webapi_server(GPParams *params)
 {
   struct mg_mgr mgr;
@@ -969,15 +1420,56 @@ int webapi_server(GPParams *params)
   signal(SIGINT, server_stop_signal);
   signal(SIGTERM, server_stop_signal);
 
+  auth_token_init();
+  if (webcfg.auth_enabled && (webcfg.auth_user[0] == 0 || webcfg.auth_password[0] == 0))
+    puts("WARNING: authentication is enabled, but user or password is empty - nobody can log in.");
+  else if (!webcfg.auth_enabled)
+    puts("WARNING: authentication is disabled - everybody in the network can use the camera.");
+
+  {
+    /* a camera given with a fixed non-USB port (e.g. --port disk:/tmp) is
+     * not searched by auto detection */
+    GPPortInfo info;
+    GPPortType type = GP_PORT_NONE;
+    if (gp_camera_get_port_info(p->camera, &info) == GP_OK)
+      gp_port_info_get_type(info, &type);
+    camera_fixed_port = (type != GP_PORT_NONE && type != GP_PORT_USB);
+    camera_connected = (gp_camera_init(p->camera, p->context) == GP_OK);
+    if (camera_connected)
+    {
+      CameraAbilities a;
+      gp_camera_get_abilities(p->camera, &a);
+      printf("camera: connected %s\n", a.model);
+    }
+    else
+    {
+      puts("camera: none connected, waiting for one ...");
+      gp_camera_exit(p->camera, p->context);
+    }
+    camera_check_at = mg_millis() + CAMERA_CHECK_MS;
+    fflush(stdout);
+  }
+
   int streams = 0;
   do
   {
-    /* a job does its own waiting (max. 50 ms per step); poll quickly while a
-     * capture-movie stream is open (a live view frame takes ~30 ms anyway),
-     * slow down after a camera error */
-    mg_mgr_poll(&mgr, job_active() ? 0 : (streams > 0 ? 1 : (streams < 0 ? 200 : 1000)));
+    /* a job does its own waiting (max. 50 ms per step); during the pauses
+     * of a sequence poll every 20 ms; poll quickly while a capture-movie
+     * stream wants frames (a live view frame takes ~30 ms anyway), slow
+     * down after a camera error */
+    int wait = 1000;
+    if (job_active())
+      wait = 0;
+    else if (seq_active())
+      wait = 20;
+    else if (streams > 0)
+      wait = movie_wait_ms > 1 ? (int)movie_wait_ms : 1;
+    else if (streams < 0)
+      wait = 200;
+    mg_mgr_poll(&mgr, wait);
     job_step();
     streams = stream_movie_frames(&mgr);
+    camera_check(streams);
   } while (webcfg.server_done == FALSE && server_signal == 0);
 
   if (server_signal != 0)

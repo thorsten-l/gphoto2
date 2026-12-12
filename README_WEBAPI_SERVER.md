@@ -8,12 +8,16 @@ I need to control my camera via a small embedded controller so i decided to impl
 [mongoose](https://github.com/cesanta/mongoose) HTTP server. It is built
 together with `gphoto2` from this repository.
 
-Current versions: WebAPI server 1.1.0, gphoto2 2.5.32.1, mongoose 7.24
+Current versions: WebAPI server 1.2.0, gphoto2 2.5.32.1, mongoose 7.24
 (bundled in `gphoto2/mongoose`), tested with libgphoto2 2.5.34 and a
 Canon EOS 550D.
 
 A browser front end is available as
 [gphoto2-web-app](https://github.com/thorsten-l/gphoto2-web-app).
+
+Changes: [CHANGELOG_WEBAPI_SERVER.md](CHANGELOG_WEBAPI_SERVER.md).
+How the server works inside: [DEVELOPMENT_WEBAPI_SERVER.md](DEVELOPMENT_WEBAPI_SERVER.md).
+Tests: [tests/server](tests/server/README.md).
 
 ## Build
 
@@ -51,7 +55,8 @@ keep the images on the camera after capturing
 | `--server` | start the server. **Must be the last option**: `--server-url`, `--auth-*` and `--html-root` after it are not applied |
 | `--server-url=URL` | listen address, default `http://0.0.0.0:8866` |
 | `--keep` / `--keep-raw` / `--no-keep` | keep images (or only RAW images) on the camera after downloading them, or delete them |
-| `--auth-enabled` | require HTTP basic authentication for all `/api/...` calls |
+| `--auth-enabled` | require authentication for all `/api/...` calls (see [authentication](#authentication)) |
+| `--auth-disabled` | no authentication (default) |
 | `--auth-user=USER` | user name for basic authentication |
 | `--auth-password=PASSWORD` | password for basic authentication |
 | `--html-root=DIR` | serve static files (e.g. the gphoto2-web-app) from `DIR` for all non-API paths |
@@ -76,9 +81,11 @@ html_root=
 
 ### notes
 
-- A camera has to be connected when the server starts, otherwise it exits
-  with "Could not detect any camera". Run it in a restart loop or as a
-  service with automatic restart.
+- The server starts without a camera and connects one as soon as it is
+  plugged in or switched on. While idle it checks the camera every
+  3 seconds; a camera that was switched off or unplugged is searched again
+  (`/api/camera/status`, log lines `camera: lost ...` / `camera: connected ...`).
+  (Before 1.2.0 the server exited without a camera.)
 - On Linux desktops the gvfs camera monitor (`gvfs-gphoto2-volume-monitor`)
   claims the camera. Stop and mask it, otherwise the server cannot access
   the camera ("Could not claim the USB device").
@@ -98,9 +105,42 @@ html_root=
   actions (e.g. a photo taken at the camera body), so a capture reports only
   its own files.
 - All responses carry `Access-Control-Allow-Origin: *`, so a web app from a
-  different origin can use the API.
-- All responses carry `Access-Control-Allow-Origin: *`, so a web app from a
-  different origin can use the API.
+  different origin can use the API. `OPTIONS` requests (CORS preflight)
+  are answered with `204` and allow the `Authorization` header.
+- Numbers in query parameters use a decimal point (`interval=1.5`), also
+  when the server runs with a German locale.
+
+### authentication
+
+Without `--auth-enabled` everybody who can reach the server can take
+photos, delete files and stop the server (it prints a warning at start).
+With `--auth-enabled` every `/api/...` call needs one of:
+
+- HTTP Basic authentication with `--auth-user` / `--auth-password`
+  (`curl -u user:password ...`),
+- the session token of `/api/auth/token` as header
+  `Authorization: Bearer <token>`,
+- the session token as query parameter `?token=<token>` - for
+  `<img src>` (e.g. the `capture-movie` stream) and links, which can not
+  send a header.
+
+The token is random and valid until the server stops. Wrong or missing
+credentials get HTTP 401 (with CORS header, JSON body
+`{ error_message: "authentication required", return_code: -1 }`).
+Static files of `--html-root` need no authentication.
+
+```sh
+gphoto2-webapi --keep --auth-enabled --auth-user=camera --auth-password='secret' --server
+# later starts read the settings from ~/.gphoto/webapi.config:
+gphoto2-webapi --keep --server
+# switch it off again:
+gphoto2-webapi --keep --auth-disabled --server
+```
+
+- `http://<server ip>:8866/api/auth/token`
+
+  `{ auth_enabled: true, token: "3f9c...", return_code: 0 }`; without
+  `--auth-enabled`: `{ auth_enabled: false, token: "", return_code: 0 }`.
 
 ## API Calls - all HTTP GET
 
@@ -122,7 +162,7 @@ a gphoto2 result code, `0` means OK, a negative value is an error
   ```jsonc
   {
     result: [
-      { name: "webapi_server", version: "1.1.0" },
+      { name: "webapi_server", version: "1.2.0" },
       { name: "gphoto2", version: "2.5.32.1", libs: "gcc, popt(m), exif, cdk, no aa, jpeg, readline, mongoose" },
       { name: "libgphoto2", version: "2.5.34", libs: "standard camlibs, gcc, no ltdl, EXIF" },
       { name: "libgphoto2_port", version: "0.12.2", libs: "iolibs: disk ptpip serial usb1 usbdiskdirect usbscsi, ..." },
@@ -146,11 +186,20 @@ a gphoto2 result code, `0` means OK, a negative value is an error
   }
   ```
 
+- `http://<server ip>:8866/api/camera/status`
+
+  connection state of the camera (see notes)
+  ```jsonc
+  { connected: true, model: "Canon EOS 550D", port: "usb:003,002", return_code: 0 }
+  ```
+
 ### capture
 
 All capture calls return the new files in the same `images` format, see
 `capture-image`. Where the camera stores the images depends on the camera
 config `/main/settings/capturetarget` (internal RAM or memory card).
+On an error the response has an `error_message` (libgphoto2 error text)
+next to `return_code`.
 
 - `http://<server ip>:8866/api/capture-image`
 
@@ -314,7 +363,10 @@ Manual shutter control like the shutter button (Canon EOS remote release):
 - `http://<server ip>:8866/api/capture-movie` 
 
   online preview as motion jpeg stream (`multipart/x-mixed-replace`), e.g.
-  `<img src="http://<server ip>:8866/api/capture-movie">`. The frames are
+  `<img src="http://<server ip>:8866/api/capture-movie">`. Optional `fps`
+  (1..60) limits the frames per second of this stream, e.g.
+  `/api/capture-movie?fps=10` (default: as fast as the camera delivers,
+  about 30 fps / 8-10 MB/s with the EOS 550D). The frames are
   captured in the server's main loop; several streams at the same time get
   the same frames, other API calls are answered between the frames. While a
   capture (e.g. a long exposure) runs, the stream pauses. If the camera
@@ -326,6 +378,56 @@ Manual shutter control like the shutter button (Canon EOS remote release):
   goes down (Canon EOS config `viewfinder` = 0). The next `capture-movie` or
   `show-preview` starts the live view again.
   Response `{ streams_closed: 1, return_code: 0 }`.
+
+### sequence
+
+Image sequences run on the server: the client may disconnect, the sequence
+goes on. Set Tv, Av, ISO, ... with `config/set-index` before the start.
+Each image is taken like `trigger-capture` or, with `bulb`, like
+`capture-bulb`. While a sequence runs (also in its pauses) other captures,
+shutter calls and `show-preview` get HTTP 409 / `return_code: -110`, and a
+`capture-movie` stream pauses. If the camera is still busy writing the
+last image (`-110`), the server tries again for up to 15 seconds.
+
+- `http://<server ip>:8866/api/sequence/start?count=10&interval=5[&bulb=30]`
+
+  `count` images (1..9999), `interval` = pause in seconds between the end
+  of one image and the start of the next (0..86400, fraction allowed),
+  optional `bulb` = bulb exposure in seconds (1..240, camera in mode M
+  with shutter speed "Bulb"). Response `{ return_code: 0 }`; HTTP 400 for
+  invalid parameters, HTTP 409 if the camera is busy or (with `bulb`) the
+  shutter speed is not "Bulb".
+
+- `http://<server ip>:8866/api/sequence/status`
+
+  ```jsonc
+  {
+    running: true,
+    phase: "wait",             // "idle", "wait" (pause) or "shot" (image in progress)
+    end: null,                 // after the end: "done", "aborted" or "error"
+    count: 10, done: 2,
+    interval_ms: 5000, bulb_seconds: 0,
+    stop_requested: false,
+    elapsed_ms: 13355,         // since the start (until the end)
+    next_image_in_ms: 3290,    // -1 if no image is pending
+    shots: [
+      { index: 1, started_ms: 0, duration_ms: 4649,
+        files: ["/store_00020001/DCIM/100CANON/IMG_0492.CR2", "/store_00020001/DCIM/100CANON/IMG_0492.JPG"],
+        return_code: 0 },
+      { index: 2, started_ms: 6655, duration_ms: 4697, files: [ ... ],
+        exposure_ms: 3049,     // bulb only
+        return_code: 0 }
+    ],
+    return_code: 0             // error of the image that stopped the sequence
+  }
+  ```
+
+  The status (with all shots) stays available until the next start.
+
+- `http://<server ip>:8866/api/sequence/stop`
+
+  during a pause the sequence ends at once, during an image after it.
+  Response: the status.
 
 ### server
 
@@ -397,6 +499,24 @@ Settings that depend on the mode (e.g. Av in mode P) offer only one choice.
     return_code: 0
   }
   ```
+
+- `http://<server ip>:8866/api/config/get-multi?paths=<config name>,<config name>,...`
+
+  several `config/get` in one request; `results` holds one `config/get`
+  response per path, in the same order (with its own `return_code`)
+
+  ```jsonc
+  {
+    results: [
+      { path: "/main/imgsettings/iso", label: "ISO-Empfindlichkeit", current: "100", choice: [ ... ], return_code: 0 },
+      { path: "/main/capturesettings/aperture", ... , return_code: 0 }
+    ],
+    return_code: 0             // -2 without paths
+  }
+  ```
+
+  Since 1.2.0 a full config path is read with libgphoto2's single config
+  call (~10 ms instead of reading the whole config tree, 30-200 ms).
 
 - `http://<server ip>:8866/api/config/set-index/<config name>?i=<index value>` 
 

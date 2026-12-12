@@ -1,0 +1,138 @@
+# Changelog - gphoto2-webapi server
+
+All notable changes of the `gphoto2-webapi` REST server
+(`WEBAPI_SERVER_VERSION` in `gphoto2/gphoto2-webapi.h`).
+The API documentation is in [README_WEBAPI_SERVER.md](README_WEBAPI_SERVER.md).
+
+## 1.2.0 - 2026-12-12
+
+### Added
+
+- **Authentication with session token.** With `--auth-enabled` every
+  `/api/...` call needs HTTP Basic auth or the session token of the new
+  `/api/auth/token` (as `Authorization: Bearer <token>` or `?token=<token>`
+  for `<img src>` and links). The token is random and valid until the
+  server stops. Credentials are compared in constant time.
+- `--auth-disabled` switches authentication off again (the setting is kept
+  in `~/.gphoto/webapi.config`).
+- CORS preflight: `OPTIONS` requests are answered with `204` and allow the
+  `Authorization` header, so a web app from another origin can log in.
+- **Camera reconnect.** The server starts without a camera and connects one
+  as soon as it appears. While idle it checks the camera every 3 seconds;
+  a camera that was switched off or unplugged is searched again by auto
+  detection (the USB device number changes). New `/api/camera/status`.
+- **Server side image sequences**: `/api/sequence/start?count=&interval=[&bulb=]`,
+  `/api/sequence/status`, `/api/sequence/stop`. A sequence keeps running
+  when the client disconnects; each image is a trigger capture or a bulb
+  exposure; "camera busy" after an image is retried.
+- `/api/capture-movie?fps=<1..60>`: frames per second per stream (less
+  bandwidth over WLAN).
+- `/api/config/get-multi?paths=a,b,c`: several config values in one request.
+
+### Changed
+
+- `config/get`, `config/set-index` and `config/set` with a full path
+  (`/main/imgsettings/iso`) use libgphoto2's single config call: ~10 ms
+  instead of 30-200 ms for reading the whole config tree.
+- Capture responses with an error carry `error_message` (the libgphoto2
+  error text) next to `return_code`.
+- The server prints a warning at startup when authentication is disabled.
+- The 401 response carries the CORS header and a JSON body.
+
+### Fixed
+
+- `capture-image` errors produced invalid JSON
+  (`"images":["error_message": ...,]`).
+- Number parameters with a fraction (`interval=1.5`) were read with the
+  server locale (German: decimal comma) and lost the fraction.
+- The three `const` compiler warnings in `gphoto2-webapi.c`.
+
+## 1.1.0 - 2026-12-12
+
+### Added
+
+- **Jobs** for long captures: `trigger-capture`, `capture-bulb` and
+  `shutter/release` after a full press run step by step in the server main
+  loop. The server answers other requests while a job waits for the
+  camera; other captures get HTTP 409 / `return_code -110` (camera busy).
+- `shutter/full-press?max_seconds=`: automatic release (default 3600 s) and
+  release when the server stops.
+- SIGTERM/SIGINT stop the server cleanly (finish a job, release the
+  shutter, close the camera); a second signal kills at once.
+- Test suite `tests/server/test_webapi.py` (Python 3, standard library).
+
+### Fixed
+
+- Memory leak of the whole file in `file/get` and `file/download`.
+- `file/delete` sent two responses (keep-alive desynchronisation).
+- `file/list/` (root folder) and short `file/*` paths got no response.
+- One byte buffer overflow in `file/list`.
+- Stale camera events made a capture report files of earlier actions.
+- `capture-image` waited 3 s (now at most 1 s) for further files.
+- `show-preview` freed the data of a libgphoto2 file object.
+- `capture-movie` streams are closed after ~5 s without frames.
+- The server exits with an error if it can not listen (address in use).
+- The timeout thread no longer busy-waits.
+
+### Build
+
+- CI: aalib code is excluded from `gphoto2-webapi` (link error
+  `undefined reference to gp_cmd_capture_preview` with `libaa1-dev`).
+- The Checkmarx workflow of the upstream project was removed (it needs
+  secrets of the upstream project).
+
+## 1.0.2 - 2026-12-11
+
+### Added
+
+- `/api/preview/stop`: closes all `capture-movie` streams and ends the live
+  view (mirror down).
+
+### Fixed
+
+- `capture-movie` showed only a still image after the first stream: the
+  stream thread kept a pointer to a closed connection. The frames are now
+  sent from the main loop to all open streams; several streams at the same
+  time get the same frames.
+- The multipart boundary of `capture-movie` did not match its header.
+
+## 1.0.0 - 2026-12-11
+
+### Added
+
+- `capture-bulb?seconds=`: long exposures (Canon EOS remote release). The
+  exposure time is counted from the opening of the shutter, so focusing
+  does not shorten it; the response reports the measured time.
+- Manual shutter control: `shutter/half-press` (repeatable),
+  `shutter/full-press` (alias `shutter/press`), `shutter/release`,
+  `shutter/state`.
+
+### Fixed
+
+- Keep-alive connections hung after responses written by hand
+  (`file/get`, `show-preview`, 401) since mongoose 7.14; browsers blocked
+  after "show image".
+- `config/set-index` and `config/set` without `?i=` / `?v=` crashed the
+  server.
+
+## 0.0.16 - 2026-12-11
+
+### Changed
+
+- `trigger-capture` waits for the new files and returns them in `images`
+  (optional `?timeout=`), like `capture-image`.
+
+## 0.0.15 - 2026-12-11
+
+### Changed
+
+- Based on gphoto2 2.5.32.1 (merge of upstream master), built and tested
+  with libgphoto2 2.5.34.
+- mongoose updated from 7.7 to 7.24 (API changes adapted).
+- Author line: 2022-2026, Thorsten Ludewig.
+
+## 0.0.14 and earlier - 2022
+
+First versions of the server: gphoto2 2.5.28 with an embedded mongoose 7.7
+HTTP server; capture, preview, config, file and EXIF calls, HTTP Basic
+authentication, static web root.

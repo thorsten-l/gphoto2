@@ -1733,6 +1733,19 @@ list_config_action (struct mg_connection *c, GPParams *p)
 	return ret;
 }
 
+/* the widget name of a config path ("/main/imgsettings/iso" -> "iso"):
+ * the single config calls take only the name (webapi); the gphoto2 CLI
+ * keeps the upstream behaviour */
+static const char *
+_single_config_name (const char *name) {
+#ifdef GPHOTO2_WEBAPI
+	const char *base = strrchr (name, '/');
+	if (base != NULL && base[1] != 0)
+		return base + 1;
+#endif
+	return name;
+}
+
 static int
 _find_widget_by_name (GPParams *p, const char *name, CameraWidget **child, CameraWidget **rootconfig) {
 	int	ret;
@@ -1743,6 +1756,17 @@ _find_widget_by_name (GPParams *p, const char *name, CameraWidget **child, Camer
 		*rootconfig = *child;
 		return GP_OK;
 	}
+
+#ifdef GPHOTO2_WEBAPI
+	/* "/main/capturesettings/aperture": the single config call takes only
+	 * the widget name; reading the whole config tree takes much longer */
+	if (_single_config_name (name) != name) {
+		if (gp_camera_get_single_config (p->camera, _single_config_name (name), child, p->context) == GP_OK) {
+			*rootconfig = *child;
+			return GP_OK;
+		}
+	}
+#endif
 
 	ret = gp_camera_get_config (p->camera, rootconfig, p->context);
 	if (ret != GP_OK) return ret;
@@ -2185,7 +2209,7 @@ set_config_action (GPParams *p, const char *name, const char *value) {
 	}
 	if (ret == GP_OK) {
 		if (child == rootconfig)
-			ret = gp_camera_set_single_config (p->camera, name, child, p->context);
+			ret = gp_camera_set_single_config (p->camera, _single_config_name (name), child, p->context);
 		else
 			ret = gp_camera_set_config (p->camera, rootconfig, p->context);
 		if (ret != GP_OK)
@@ -2256,7 +2280,7 @@ set_config_index_action (GPParams *p, const char *name, const char *value) {
 	}
 	if (ret == GP_OK) {
 		if (child == rootconfig)
-			ret = gp_camera_set_single_config (p->camera, name, child, p->context);
+			ret = gp_camera_set_single_config (p->camera, _single_config_name (name), child, p->context);
 		else
 			ret = gp_camera_set_config (p->camera, rootconfig, p->context);
 		if (ret != GP_OK)
@@ -2401,7 +2425,7 @@ set_config_value_action (GPParams *p, const char *name, const char *value) {
 	}
 	if (ret == GP_OK) {
 		if (child == rootconfig)
-			ret = gp_camera_set_single_config (p->camera, name, child, p->context);
+			ret = gp_camera_set_single_config (p->camera, _single_config_name (name), child, p->context);
 		else
 			ret = gp_camera_set_config (p->camera, rootconfig, p->context);
 		if (ret != GP_OK)
