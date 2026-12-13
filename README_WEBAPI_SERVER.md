@@ -8,9 +8,9 @@ I need to control my camera via a small embedded controller so i decided to impl
 [mongoose](https://github.com/cesanta/mongoose) HTTP server. It is built
 together with `gphoto2` from this repository.
 
-Current versions: WebAPI server 1.3.0, gphoto2 2.5.32.1, mongoose 7.24
+Current versions: WebAPI server 1.3.1, gphoto2 2.5.32.1, mongoose 7.24
 (bundled in `gphoto2/server/mongoose`), tested with libgphoto2 2.5.34 and a
-Canon EOS 550D.
+Canon EOS 550D on Linux (Ubuntu, x86_64) and macOS (Apple Silicon).
 
 A browser front end is available as
 [gphoto2-webapp](https://github.com/thorsten-l/gphoto2-webapp).
@@ -32,8 +32,50 @@ make install
 
 This installs `gphoto2` and `gphoto2-webapi` to `/opt/gphoto2/bin`.
 
+`build-scripts/build-native.sh` builds libgphoto2 and this repository on
+Debian/Ubuntu in one go (see [build-scripts/README.md](build-scripts/README.md)).
+
 The server sources are in `gphoto2/server/` (one module per topic, see
 [DEVELOPMENT_WEBAPI_SERVER.md](DEVELOPMENT_WEBAPI_SERVER.md)).
+
+### macOS (Apple Silicon and Intel)
+
+`build-scripts/build-macos.sh` does all of this (see
+[build-scripts/README.md](build-scripts/README.md)); the steps by hand:
+
+Homebrew provides libgphoto2 and the other libraries. No sudo is needed,
+the example installs to `~/.local/gphoto2`:
+
+```sh
+brew install libgphoto2 popt libexif jpeg-turbo readline gettext \
+             autoconf automake libtool pkgconf
+
+BREW=$(brew --prefix)
+export PATH="$BREW/opt/gettext/bin:$PATH"
+export PKG_CONFIG_PATH="$BREW/lib/pkgconfig:$BREW/opt/readline/lib/pkgconfig"
+export CPPFLAGS="-I$BREW/include -I$BREW/opt/readline/include"
+export LDFLAGS="-L$BREW/lib -L$BREW/opt/readline/lib"
+
+autoreconf --install --symlink
+./configure --prefix=$HOME/.local/gphoto2 --without-cdk --without-aalib
+make -j$(sysctl -n hw.ncpu)
+make install
+```
+
+When a PTP camera is plugged in, macOS starts `ptpcamerad` (Image Capture,
+Photos), which claims the camera ("Could not claim the USB device"; the
+server logs a hint). Stop it before you start the server, and set
+"Connecting this camera opens: No application" for the camera in Image
+Capture:
+
+```sh
+killall -9 ptpcamerad
+~/.local/gphoto2/bin/gphoto2-webapi --keep --server-url=http://0.0.0.0:8866 --server
+```
+
+`ptpcamerad` comes back when Image Capture or Photos is opened. Stop it
+again; the server connects the camera by itself as soon as it is free.
+macOS asks once whether the server may accept incoming connections.
 
 ## Run server
 
@@ -91,7 +133,8 @@ html_root=
   (Before 1.2.0 the server exited without a camera.)
 - On Linux desktops the gvfs camera monitor (`gvfs-gphoto2-volume-monitor`)
   claims the camera. Stop and mask it, otherwise the server cannot access
-  the camera ("Could not claim the USB device").
+  the camera ("Could not claim the USB device"). On macOS the same is done
+  by `ptpcamerad` (see "macOS" above).
 - Stop the server with SIGTERM/SIGINT (`kill`, Ctrl-C) or
   `/api/server/shutdown`: it finishes a running capture, releases a pressed
   shutter and closes the camera. A second signal terminates it at once.
@@ -165,7 +208,7 @@ a gphoto2 result code, `0` means OK, a negative value is an error
   ```jsonc
   {
     result: [
-      { name: "webapi_server", version: "1.3.0" },
+      { name: "webapi_server", version: "1.3.1" },
       { name: "gphoto2", version: "2.5.32.1", libs: "gcc, popt(m), exif, cdk, no aa, jpeg, readline, mongoose" },
       { name: "libgphoto2", version: "2.5.34", libs: "standard camlibs, gcc, no ltdl, EXIF" },
       { name: "libgphoto2_port", version: "0.12.2", libs: "iolibs: disk ptpip serial usb1 usbdiskdirect usbscsi, ..." },

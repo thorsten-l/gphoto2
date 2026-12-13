@@ -64,3 +64,37 @@ jobs:
     #  run: NPROC=$(nproc); set -x; make -j$NPROC -l$NPROC installcheck
     #- name: make distcheck
     #  run: NPROC=$(nproc); set -x; make -j$NPROC -l$NPROC distcheck
+
+  build-macos:
+
+    runs-on: macos-latest
+
+    steps:
+    - uses: actions/checkout@v7
+    - name: brew install
+      run: brew install libgphoto2 popt libexif jpeg-turbo readline gettext autoconf automake libtool pkgconf
+    - name: Homebrew paths
+      run: |
+        BREW=$(brew --prefix)
+        echo "$BREW/opt/gettext/bin" >> "$GITHUB_PATH"
+        echo "PKG_CONFIG_PATH=$BREW/lib/pkgconfig:$BREW/opt/readline/lib/pkgconfig" >> "$GITHUB_ENV"
+        echo "CPPFLAGS=-I$BREW/include -I$BREW/opt/readline/include" >> "$GITHUB_ENV"
+        echo "LDFLAGS=-L$BREW/lib -L$BREW/opt/readline/lib" >> "$GITHUB_ENV"
+    - name: autoreconf
+      run: autoreconf -i -f
+    - name: configure
+      run: ./configure --prefix=$PWD/__prefix-macos --without-cdk --without-aalib
+    - name: make
+      run: make -j$(sysctl -n hw.ncpu)
+    - name: make install
+      run: make install
+    - name: smoke test (Directory Browse camera)
+      run: |
+        mkdir -p "$RUNNER_TEMP/camera"
+        ./__prefix-macos/bin/gphoto2-webapi --camera "Directory Browse" --port "disk:$RUNNER_TEMP/camera" \
+          --server-url=http://127.0.0.1:8866 --auth-disabled --server > webapi.log 2>&1 &
+        for i in $(seq 1 30); do curl -sf http://127.0.0.1:8866/api/version && break; sleep 1; done
+        curl -sf http://127.0.0.1:8866/api/version | grep -q '"webapi_server"'
+        curl -sf http://127.0.0.1:8866/api/camera/status
+        kill %1; wait || true
+        cat webapi.log

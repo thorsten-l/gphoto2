@@ -183,6 +183,11 @@ connections that are still answered later from the main loop:
 | `'M'` | `capture-movie` stream | never (stream until the client closes it, or `preview/stop`) |
 | `'J'` | response of a running job | the job's last chunk (`job_finish()`) |
 
+Files of the web root (`--html-root`, `mg_http_serve_dir()`) are also sent
+later: mongoose sets `c->pfn = static_cb` and keeps the open file in
+`c->pfn_data` until it is sent. `fn()` notices the changed `c->pfn` and
+leaves `pfn_data` alone (clearing it crashed the server before).
+
 Rule for new handlers: complete the response in the handler, or set one of
 these markers and complete it later. Test keep-alive with several URLs in
 one `curl` call (`curl url1 url2 url3` uses one connection).

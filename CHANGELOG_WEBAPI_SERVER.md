@@ -4,6 +4,30 @@ All notable changes of the `gphoto2-webapi` REST server
 (`WEBAPI_SERVER_VERSION` in `gphoto2/server/gphoto2-webapi.h`).
 The API documentation is in [README_WEBAPI_SERVER.md](README_WEBAPI_SERVER.md).
 
+## 1.3.1 - 2026-12-13
+
+### Added
+
+- **macOS.** Build instructions for macOS with Homebrew's libgphoto2
+  (README, "macOS"), and a `build-macos` job in the C/C++ CI with a smoke
+  test against the "Directory Browse" camera.
+- **`build-scripts/`**: `build-native.sh` (Debian/Ubuntu, into
+  `/opt/gphoto2`), `build-macos.sh` (Homebrew, into `~/.local/gphoto2`),
+  `macos/run-webapi.sh` and `macos/launchagent.sh` (LaunchAgent). They build
+  this checkout and the web app next to it.
+- The server logs a hint when another program holds the camera
+  (`ptpcamerad` on macOS, the gvfs monitor on Linux).
+
+### Fixed
+
+- **Crash when serving the web app** (`--html-root`, since 1.0.0): the
+  keep-alive fix in `fn()` cleared `pfn_data` also while mongoose was
+  sending a file (`mg_http_serve_dir`), which then read a NULL file handle.
+  `fn()` now leaves `pfn_data` alone when the protocol handler changed.
+- Driver timeout threads: the thread id was truncated to `unsigned int`
+  (`pthread_t` is a pointer on macOS, 64 bits wide on Linux); they are now
+  kept in a table. On macOS this was a compile error.
+
 ## 1.3.0 - 2026-12-12
 
 ### Changed

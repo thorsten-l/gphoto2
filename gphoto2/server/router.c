@@ -114,11 +114,16 @@ handle_event(struct mg_connection *c, int ev, void *ev_data)
 void
 fn(struct mg_connection *c, int ev, void *ev_data)
 {
+  mg_event_handler_t pfn = c->pfn;
+
   handle_event(c, ev, ev_data);
 
   /* 'M': capture-movie stream, 'J': response of a running job
-   * (finished by job_step() - its last chunk clears pfn_data) */
-  if (ev == MG_EV_HTTP_MSG && c->data[0] != 'M' && c->data[0] != 'J')
+   * (finished by job_step() - its last chunk clears pfn_data).
+   * A changed protocol handler means mongoose sends a file of the web root
+   * (mg_http_serve_dir: pfn = static_cb, pfn_data = the open file); it
+   * restores both when the file is sent, clearing pfn_data would crash. */
+  if (ev == MG_EV_HTTP_MSG && c->data[0] != 'M' && c->data[0] != 'J' && c->pfn == pfn)
   {
     c->pfn_data = NULL;
   }

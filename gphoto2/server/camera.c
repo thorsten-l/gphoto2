@@ -35,6 +35,9 @@
  * initialized again.
  */
 int camera_connected = FALSE;
+
+/* the "claimed by another program" hint was printed since the last connect */
+static int claim_hint_shown = FALSE;
 int camera_fixed_port = FALSE;
 unsigned long camera_check_at = 0;
 
@@ -139,9 +142,23 @@ camera_check(int streams)
     printf("camera: connected %s\n", a.model);
     fflush(stdout);
     camera_connected = TRUE;
+    claim_hint_shown = FALSE;
   }
   else
   {
+    /* another program holds the camera: say which one, once per streak */
+    if (r == GP_ERROR_IO_USB_CLAIM && !claim_hint_shown)
+    {
+#ifdef __APPLE__
+      printf("camera: USB device claimed by another program, "
+             "stop it with: killall -9 ptpcamerad\n");
+#else
+      printf("camera: USB device claimed by another program "
+             "(gvfs-gphoto2-volume-monitor?)\n");
+#endif
+      fflush(stdout);
+      claim_hint_shown = TRUE;
+    }
     gp_camera_exit(gp_params.camera, gp_params.context); /* try again next time */
   }
 }

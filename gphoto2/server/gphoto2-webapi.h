@@ -58,7 +58,7 @@
 #endif
 
 /* version reported by /api/version; see CHANGELOG_WEBAPI_SERVER.md */
-#define WEBAPI_SERVER_VERSION "1.3.0"
+#define WEBAPI_SERVER_VERSION "1.3.1"
 
 /* ------------------------------------------------------------ helpers */
 

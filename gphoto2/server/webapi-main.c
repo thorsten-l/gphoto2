@@ -126,12 +126,26 @@ thread_func(void *data)
   pthread_cleanup_pop(1);
 }
 
+/*
+ * The timeout ids are unsigned int, but pthread_t is a pointer on macOS
+ * (and 64 bits wide on Linux): keep the threads in a table and hand out
+ * its index + 1 as id (0 = no thread).
+ */
+#define MAX_TIMEOUT_THREADS 16
+static pthread_t timeout_threads[MAX_TIMEOUT_THREADS];
+static int timeout_thread_used[MAX_TIMEOUT_THREADS];
+
 static unsigned int
 start_timeout_func(Camera *camera, unsigned int timeout,
                    CameraTimeoutFunc func, void __unused__ *data)
 {
-  pthread_t tid;
   ThreadData *td;
+  int i;
+
+  for (i = 0; i < MAX_TIMEOUT_THREADS && timeout_thread_used[i]; i++)
+    ;
+  if (i == MAX_TIMEOUT_THREADS)
+    return 0;
 
   td = malloc(sizeof(ThreadData));
   if (!td)
@@ -141,19 +155,26 @@ start_timeout_func(Camera *camera, unsigned int timeout,
   td->timeout = timeout;
   td->func = func;
 
-  pthread_create(&tid, NULL, thread_func, td);
+  if (pthread_create(&timeout_threads[i], NULL, thread_func, td) != 0)
+  {
+    free(td);
+    return 0;
+  }
+  timeout_thread_used[i] = TRUE;
 
-  return (tid);
+  return i + 1;
 }
 
 static void
 stop_timeout_func(Camera __unused__ *camera, unsigned int id,
                   void __unused__ *data)
 {
-  pthread_t tid = id;
+  if (id < 1 || id > MAX_TIMEOUT_THREADS || !timeout_thread_used[id - 1])
+    return;
 
-  pthread_cancel(tid);
-  pthread_join(tid, NULL);
+  pthread_cancel(timeout_threads[id - 1]);
+  pthread_join(timeout_threads[id - 1], NULL);
+  timeout_thread_used[id - 1] = FALSE;
 }
 
 #endif
