@@ -31,6 +31,7 @@
 void
 capture_response_end(struct mg_connection *c, int ret)
 {
+  camera_note_result(ret);
   mg_http_printf_chunk(c, "]");
   if (ret != GP_OK)
   {

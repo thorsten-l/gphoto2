@@ -4,6 +4,42 @@ All notable changes of the `gphoto2-webapi` REST server
 (`WEBAPI_SERVER_VERSION` in `gphoto2/server/gphoto2-webapi.h`).
 The API documentation is in [README_WEBAPI_SERVER.md](README_WEBAPI_SERVER.md).
 
+## Unreleased
+
+### Added
+
+- **Reconnect a camera that stays busy.** A camera that answers "camera
+  busy" (-110) to 3 API calls in a row over at least 5 s is reconnected
+  (`camera_note_result()` and `camera_check()` in `camera.c`). Seen with a
+  Canon EOS R100 connected while it was still starting up. Busy results
+  caused by the server itself (job, sequence, pressed shutter) do not count.
+
+- `/api/camera/status` reports `server_time`, `server_utc_offset` and
+  `clock_read_at` (when the
+  camera last reported its date/time: connect, or `config/set` of a
+  `datetime` setting), so a client can estimate the camera's current time
+  (Canon EOS cameras do not report their clock continuously).
+
+- **`/api/camera/reconnect`**: close and open the camera connection, so a
+  Canon EOS camera reports its properties afresh (e.g. the date/time after
+  daylight saving time was switched in the camera menu - libgphoto2 keeps
+  returning the value of the last report).
+- **Write block list for camera models** (`write_blocked` in `camera.c`):
+  `config/set` and `config/set-index` refuse settings that hang a camera
+  model with `-6` (not supported) without touching the camera;
+  `/api/camera/status` lists them in `write_blocked`. First entry: Canon EOS
+  R100 (firmware 1.0.2 and 1.3.0) - writing `artist` gets no response to
+  EOS_SetDevicePropValueEx (0x9110), fails with PTP error 0x02ff and hangs
+  the camera until its battery is removed (also plain ASCII text);
+  `ownername` and `copyright` are blocked as well.
+
+### Fixed
+
+- `config/get` of a TEXT setting: the value is JSON-escaped (a `"` or `\`
+  in e.g. the artist name broke the JSON).
+- `config/set?v=` accepts an empty value, so a text setting (owner, artist,
+  copyright) can be cleared.
+
 ## 1.3.1 - 2026-12-13
 
 ### Added

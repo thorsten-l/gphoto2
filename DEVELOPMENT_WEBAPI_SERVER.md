@@ -258,6 +258,16 @@ time.
   `gp_camera_init()`.
 - A camera with a fixed non-USB port (`--port disk:/tmp`) is only
   initialized again.
+- A camera that answers "busy" (`GP_ERROR_CAMERA_BUSY`, -110) to
+  `CAMERA_BUSY_RECONNECT_COUNT` (3) API results in a row over at least
+  `CAMERA_BUSY_RECONNECT_MS` (5 s) is reconnected the same way (log
+  `camera: busy for N s (M requests), reconnecting ...`). Seen with a
+  Canon EOS R100 that was connected while it was still starting up: every
+  request failed with -110 until the PTP session was opened again.
+  `camera_note_result()` counts the results; it is called from `http_200()`,
+  `capture_response_end()` and the config handlers. Busy results while the
+  server itself keeps the camera busy (job, sequence, pressed shutter) do
+  not count.
 - `/api/camera/status` reports the state; the log shows
   `camera: lost (...)` and `camera: connected <model>`.
 

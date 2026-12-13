@@ -49,7 +49,7 @@ api_config(struct mg_connection *c, struct mg_http_message *hm)
       if (*name == 0)
         continue;
       mg_http_printf_chunk(c, "%s{ \"path\": \"%s\"", n++ > 0 ? "," : "", name);
-      mg_http_printf_chunk(c, ",\"return_code\":%d}", get_config_action(c, &gp_params, name));
+      mg_http_printf_chunk(c, ",\"return_code\":%d}", camera_note_result(get_config_action(c, &gp_params, name)));
     }
     mg_http_printf_chunk(c, "],\"return_code\":%d}\n", n > 0 ? GP_OK : GP_ERROR_BAD_PARAMETERS);
     MG_HTTP_CHUNK_END;
@@ -59,7 +59,7 @@ api_config(struct mg_connection *c, struct mg_http_message *hm)
   {
     MG_HTTP_CHUNK_START;
     mg_http_printf_chunk(c, "{");
-    mg_http_printf_chunk(c, "\"return_code\":%d}", list_config_action(c, &gp_params));
+    mg_http_printf_chunk(c, "\"return_code\":%d}", camera_note_result(list_config_action(c, &gp_params)));
     MG_HTTP_CHUNK_END;
   }
 
@@ -67,7 +67,7 @@ api_config(struct mg_connection *c, struct mg_http_message *hm)
   {
     MG_HTTP_CHUNK_START;
     mg_http_printf_chunk(c, "{");
-    mg_http_printf_chunk(c, "\"return_code\":%d}", list_all_config_action(c, &gp_params));
+    mg_http_printf_chunk(c, "\"return_code\":%d}", camera_note_result(list_all_config_action(c, &gp_params)));
     MG_HTTP_CHUNK_END;
   }
 
@@ -83,7 +83,12 @@ api_config(struct mg_connection *c, struct mg_http_message *hm)
       buffer[MIN((int)hm->uri.len, 255)] = 0;
       char *name = buffer + 21;
 
-      if (mg_http_get_var(&hm->query, "i", index, sizeof(index)) > 0)
+      if (camera_write_blocked(name))
+      {
+        printf("config: writing %s is blocked for this camera model (hangs it)\n", name);
+        ret = GP_ERROR_NOT_SUPPORTED;
+      }
+      else if (mg_http_get_var(&hm->query, "i", index, sizeof(index)) > 0)
       {
         ret = set_config_index_action(&gp_params, name, index);
       }
@@ -100,7 +105,7 @@ api_config(struct mg_connection *c, struct mg_http_message *hm)
 
     MG_HTTP_CHUNK_START;
     mg_http_printf_chunk(c, "{ \"path\": \"%s\"", name);
-    mg_http_printf_chunk(c, ",\"return_code\":%d}", get_config_action(c, &gp_params, name));
+    mg_http_printf_chunk(c, ",\"return_code\":%d}", camera_note_result(get_config_action(c, &gp_params, name)));
     MG_HTTP_CHUNK_END;
   }
 
@@ -115,9 +120,18 @@ api_config(struct mg_connection *c, struct mg_http_message *hm)
       buffer[MIN((int)hm->uri.len, 255)] = 0;
       char *name = buffer + 15;
 
-      if (mg_http_get_var(&hm->query, "v", value, sizeof(value)) > 0)
+      if (camera_write_blocked(name))
+      {
+        printf("config: writing %s is blocked for this camera model (hangs it)\n", name);
+        ret = GP_ERROR_NOT_SUPPORTED;
+      }
+      /* >= 0: an empty value is allowed (clears a text setting) */
+      else if (mg_http_get_var(&hm->query, "v", value, sizeof(value)) >= 0)
       {
         ret = set_config_action(&gp_params, name, value);
+        /* the camera's date/time property now holds the value just set */
+        if (ret == GP_OK && strstr(name, "datetime") != NULL)
+          camera_clock_read_at = time(NULL);
       }
     }
 

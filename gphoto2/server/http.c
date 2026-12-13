@@ -48,6 +48,7 @@ const char *content_type_text_html = "Content-Type: text/html\r\n";
 void
 http_200(struct mg_connection *c, int ret)
 {
+  camera_note_result(ret);
   MG_HTTP_CHUNK_START;
   mg_http_printf_chunk(c, "{\"return_code\": %d}", ret );
   MG_HTTP_CHUNK_END;

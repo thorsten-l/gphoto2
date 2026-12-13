@@ -36,8 +36,43 @@
  */
 int camera_connected = FALSE;
 
+/* server time when the camera last reported its clock: some cameras (Canon
+ * EOS) report the date/time property only when connected or when it is set,
+ * libgphoto2 then returns this value until the next report */
+time_t camera_clock_read_at = 0;
+
 /* the "claimed by another program" hint was printed since the last connect */
 static int claim_hint_shown = FALSE;
+
+/*
+ * Some cameras (seen with a Canon EOS R100 connected while it was still
+ * starting up) answer every request with "camera busy" until the PTP session
+ * is opened again. camera_note_result() counts such results of the API
+ * calls; camera_check() reconnects when the camera was busy for
+ * CAMERA_BUSY_RECONNECT_COUNT results in a row over at least
+ * CAMERA_BUSY_RECONNECT_MS. Busy results while the server itself keeps the
+ * camera busy (job, sequence, pressed shutter) do not count.
+ */
+static int busy_count = 0;
+static unsigned long busy_since = 0;
+
+int
+camera_note_result(int r)
+{
+  if (!camera_connected || job_active() || seq_active() ||
+      shutter_get_state() != SHUTTER_STATE_RELEASED)
+    return r;
+
+  if (r == GP_ERROR_CAMERA_BUSY)
+  {
+    if (busy_count++ == 0)
+      busy_since = mg_millis();
+  }
+  else if (r >= GP_OK)
+    busy_count = 0;
+
+  return r;
+}
 int camera_fixed_port = FALSE;
 unsigned long camera_check_at = 0;
 
@@ -89,6 +124,49 @@ camera_connect(void)
   return gp_camera_init(gp_params.camera, gp_params.context);
 }
 
+/*
+ * Settings that must not be written on some camera models: writing them
+ * hangs the camera (no reaction, not even to the power switch, until the
+ * battery is removed). Seen with a Canon EOS R100 (firmware 1.0.2,
+ * libgphoto2 2.5.34): setting "artist" fails with PTP error 0x02ff and the
+ * camera stops answering - also for plain ASCII text.
+ */
+static const struct
+{
+  const char *model;
+  const char *settings[4]; /* widget names, NULL-terminated */
+} write_blocked[] = {
+  { "Canon EOS R100", { "ownername", "artist", "copyright", NULL } },
+};
+
+/* the blocked settings of the connected camera (NULL-terminated), or NULL */
+static const char * const *
+camera_write_blocked_list(void)
+{
+  CameraAbilities a;
+  size_t i;
+
+  if (!camera_connected || gp_camera_get_abilities(gp_params.camera, &a) != GP_OK)
+    return NULL;
+  for (i = 0; i < sizeof(write_blocked) / sizeof(write_blocked[0]); i++)
+    if (strcmp(a.model, write_blocked[i].model) == 0)
+      return write_blocked[i].settings;
+  return NULL;
+}
+
+int
+camera_write_blocked(const char *name)
+{
+  const char * const *list = camera_write_blocked_list();
+  const char *widget = strrchr(name, '/');
+
+  widget = widget ? widget + 1 : name; /* last path element = widget name */
+  for (; list != NULL && *list != NULL; list++)
+    if (strcmp(widget, *list) == 0)
+      return TRUE;
+  return FALSE;
+}
+
 void
 camera_print_info(struct mg_connection *c)
 {
@@ -100,9 +178,61 @@ camera_print_info(struct mg_connection *c)
   gp_camera_get_abilities(gp_params.camera, &a);
   if (gp_camera_get_port_info(gp_params.camera, &info) == GP_OK)
     gp_port_info_get_path(info, &path);
-  JSON_PRINTF(c, "\"connected\":%s,\"model\":\"%s\",\"port\":\"%s\"",
+  time_t now = time(NULL);
+  struct tm lt;
+
+  localtime_r(&now, &lt);
+  /* server_utc_offset: seconds east of UTC of the server's local time - the
+   * camera's local "datetime" is converted with it (libgphoto2) */
+  JSON_PRINTF(c, "\"connected\":%s,\"model\":\"%s\",\"port\":\"%s\","
+                 "\"server_time\":%ld,\"server_utc_offset\":%ld,\"clock_read_at\":%ld",
               camera_connected ? "true" : "false", camera_connected ? a.model : "",
-              camera_connected ? path : "");
+              camera_connected ? path : "", (long)now, (long)lt.tm_gmtoff,
+              camera_connected ? (long)camera_clock_read_at : 0L);
+
+  /* settings this camera must not write (see write_blocked) */
+  {
+    const char * const *list = camera_write_blocked_list();
+    const char *sep = "";
+
+    JSON_PRINTF(c, ",\"write_blocked\":[");
+    for (; list != NULL && *list != NULL; list++, sep = ",")
+      JSON_PRINTF(c, "%s\"%s\"", sep, *list);
+    JSON_PRINTF(c, "]");
+  }
+}
+
+/*
+ * Close and open the camera connection again (/api/camera/reconnect).
+ * Canon EOS cameras report most properties (e.g. the date/time, also after a
+ * change of time zone or daylight saving time in the camera menu) only
+ * when they are connected; libgphoto2 returns the values of that report
+ * until the camera sends a change event. A new connection reads them fresh.
+ * The caller makes sure that no job, sequence or pressed shutter is active.
+ */
+int
+camera_reconnect(void)
+{
+  int r;
+
+  camera_connected = FALSE;
+  r = camera_connect();
+  if (r == GP_OK)
+  {
+    camera_connected = TRUE;
+    camera_clock_read_at = time(NULL);
+    claim_hint_shown = FALSE;
+    busy_count = 0;
+    printf("camera: reconnected\n");
+  }
+  else
+  {
+    gp_camera_exit(gp_params.camera, gp_params.context); /* camera_check() tries again */
+    printf("camera: reconnect failed (%s), searching ...\n", gp_result_as_string(r));
+  }
+  fflush(stdout);
+  camera_check_at = mg_millis() + CAMERA_CHECK_MS;
+  return r;
 }
 
 /* called from the main loop: notice a lost camera, connect a new one */
@@ -119,7 +249,15 @@ camera_check(int streams)
   if (job_active() || seq_active() || shutter_get_state() != SHUTTER_STATE_RELEASED || streams > 0)
     return;
 
-  if (camera_connected)
+  if (camera_connected && busy_count >= CAMERA_BUSY_RECONNECT_COUNT &&
+      now - busy_since >= CAMERA_BUSY_RECONNECT_MS)
+  {
+    printf("camera: busy for %lu s (%d requests), reconnecting ...\n",
+           (now - busy_since) / 1000, busy_count);
+    fflush(stdout);
+    camera_connected = FALSE;
+  }
+  else if (camera_connected)
   {
     CameraEventType evtype = GP_EVENT_UNKNOWN;
     void *data = NULL;
@@ -142,7 +280,9 @@ camera_check(int streams)
     printf("camera: connected %s\n", a.model);
     fflush(stdout);
     camera_connected = TRUE;
+    camera_clock_read_at = time(NULL);
     claim_hint_shown = FALSE;
+    busy_count = 0;
   }
   else
   {

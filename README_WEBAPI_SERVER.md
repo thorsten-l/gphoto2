@@ -131,6 +131,9 @@ html_root=
   3 seconds; a camera that was switched off or unplugged is searched again
   (`/api/camera/status`, log lines `camera: lost ...` / `camera: connected ...`).
   (Before 1.2.0 the server exited without a camera.)
+- A camera that keeps answering "camera busy" (`-110`, 3 requests in a row
+  over at least 5 seconds, not caused by a running capture) is reconnected
+  (log `camera: busy for ... reconnecting`).
 - On Linux desktops the gvfs camera monitor (`gvfs-gphoto2-volume-monitor`)
   claims the camera. Stop and mask it, otherwise the server cannot access
   the camera ("Could not claim the USB device"). On macOS the same is done
@@ -232,12 +235,37 @@ a gphoto2 result code, `0` means OK, a negative value is an error
   }
   ```
 
+- `http://<server ip>:8866/api/camera/reconnect`
+
+  closes and opens the camera connection; the answer is the same as
+  `camera/status`. Canon EOS cameras report most properties (date/time,
+  time zone, daylight saving time) only when they are connected, so a change
+  in the camera menu is seen only after a reconnect. Closes running
+  `capture-movie` streams; HTTP 409 (`-110`) while a capture job, a sequence
+  or a pressed shutter is active.
+
 - `http://<server ip>:8866/api/camera/status`
 
   connection state of the camera (see notes)
   ```jsonc
-  { connected: true, model: "Canon EOS 550D", port: "usb:003,002", return_code: 0 }
+  { connected: true, model: "Canon EOS 550D", port: "usb:003,002",
+    server_time: 1797161010,    // seconds since 1970, server clock
+    server_utc_offset: 3600,    // server's local time zone, seconds east of UTC
+    clock_read_at: 1797161006,  // when the camera last reported its date/time
+    write_blocked: [],          // settings config/set refuses for this model (they hang it)
+    return_code: 0 }
   ```
+
+  Canon EOS cameras report their date/time (`/main/settings/datetime`) only
+  when they are connected or the time is set; `config/get` returns that
+  value until then. The camera's current time is about
+  `datetime + (server_time - clock_read_at)`. libgphoto2 converts the
+  camera's local `datetime` with the server's time zone
+  (`server_utc_offset`); newer EOS cameras also report `datetimeutc`, so the
+  camera's own UTC offset (time zone + daylight saving time) is
+  `datetime + server_utc_offset - datetimeutc`. Set the camera clock with
+  `/api/config/set/main/settings/datetime?v=<seconds since 1970>` (or `?v=now`
+  for the server's time).
 
 ### capture
 

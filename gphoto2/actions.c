@@ -1870,7 +1870,7 @@ print_widget (struct mg_connection *c, GPParams *p, const char *name, CameraWidg
 			printf ("Current: %s\n",txt);
 #else
 			JSON_PRINTF(c,", \"type\": \"TEXT\""); /* parsed by scripts, no i18n */
-			JSON_PRINTF(c,", \"current\": \"%s\"", txt);
+			JSON_PRINTF(c,", \"current\": %m", MG_ESC(txt)); /* JSON-escaped */
 #endif
 		} else {
 			gp_context_error (p->context, _("Failed to retrieve value of text widget %s."), name);

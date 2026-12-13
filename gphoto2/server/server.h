@@ -81,6 +81,20 @@ void	camera_print_info (struct mg_connection *c);
 /* idle: probe the camera, reconnect a lost one (streams: open streams) */
 void	camera_check (int streams);
 
+/* reconnect a camera that answers "busy" for this many API results in a row,
+ * over at least this time (see camera_note_result()) */
+#define CAMERA_BUSY_RECONNECT_COUNT 3
+#define CAMERA_BUSY_RECONNECT_MS    5000
+/* count a gphoto2 result of an API call (busy / ok); returns r */
+int	camera_note_result (int r);
+/* TRUE: writing this setting (path or widget name) hangs the connected
+ * camera model - config/set and set-index refuse it with GP_ERROR_NOT_SUPPORTED */
+int	camera_write_blocked (const char *name);
+/* close and open the camera connection (fresh property values); GP result */
+int	camera_reconnect (void);
+/* server time when the camera last reported its date/time (connect, set) */
+extern time_t camera_clock_read_at;
+
 /* stream.c: capture-movie MJPEG streams */
 #define MOVIE_BOUNDARY "gphoto2webapi"
 /* do not queue more than this per connection (slow client: skip frames) */

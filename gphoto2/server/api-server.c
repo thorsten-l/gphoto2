@@ -81,6 +81,29 @@ api_server(struct mg_connection *c, struct mg_http_message *hm)
     MG_HTTP_CHUNK_END;
   }
 
+  else if (http_match_uri(hm, "/api/camera/reconnect"))
+  {
+    int r;
+
+    if (camera_busy(c, TRUE))
+      return TRUE;
+    if (shutter_get_state() != SHUTTER_STATE_RELEASED)
+    {
+      mg_http_reply(c, 409, content_type_application_json,
+                    "{\"error_message\":\"camera busy: the shutter is pressed\",\"return_code\":%d}\n",
+                    GP_ERROR_CAMERA_BUSY);
+      return TRUE;
+    }
+    close_movie_streams(c->mgr, NULL, NULL);
+    r = camera_reconnect();
+
+    MG_HTTP_CHUNK_START;
+    mg_http_printf_chunk(c, "{");
+    camera_print_info(c);
+    mg_http_printf_chunk(c, ",\"return_code\":%d}\n", r);
+    MG_HTTP_CHUNK_END;
+  }
+
   else if (http_match_uri(hm, "/api/camera/status"))
   {
     MG_HTTP_CHUNK_START;

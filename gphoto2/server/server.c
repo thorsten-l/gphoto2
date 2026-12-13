@@ -98,6 +98,7 @@ int webapi_server(GPParams *params)
       gp_port_info_get_type(info, &type);
     camera_fixed_port = (type != GP_PORT_NONE && type != GP_PORT_USB);
     camera_connected = (gp_camera_init(gp_params.camera, gp_params.context) == GP_OK);
+    camera_clock_read_at = time(NULL);
     if (camera_connected)
     {
       CameraAbilities a;
