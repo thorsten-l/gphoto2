@@ -1,0 +1,75 @@
+From 05e369d45f314ace4c33c9309b5adab58b55cb23 Mon Sep 17 00:00:00 2001
+From: TheProtagonist07 <63047129+TheProtagonist07@users.noreply.github.com>
+Date: Wed, 28 Oct 2026 19:21:02 +0530
+Subject: [PATCH] libusb1: finish close cleanup when release_interface fails
+
+When the camera is unplugged, libusb_release_interface fails and
+gp_libusb1_close used to return GP_ERROR_IO immediately. That skipped
+libusb_close and the free of the queued IRQ completion list, which is the
+leak LSan reports in #1262 (libusb_open handle plus _cb_irq nodes).
+
+Keep going: record the error, skip reattaching the kernel driver, still
+call libusb_close, free the IRQ list, clear dh, then return the error.
+---
+ libgphoto2_port/libusb1/libusb1.c | 18 +++++++++++-------
+ 1 file changed, 11 insertions(+), 7 deletions(-)
+
+diff --git a/libgphoto2_port/libusb1/libusb1.c b/libgphoto2_port/libusb1/libusb1.c
+index 6a9aa3a96e..0ae5dfd20c 100644
+--- a/libgphoto2_port/libusb1/libusb1.c
++++ b/libgphoto2_port/libusb1/libusb1.c
+@@ -581,6 +581,8 @@ _close_async_interrupts(GPPort *port)
+ static int
+ gp_libusb1_close (GPPort *port)
+ {
++	int ret = GP_OK;
++
+ 	C_PARAMS (port);
+ 
+ 	if (port->pl->dh == NULL)
+@@ -591,13 +593,19 @@ gp_libusb1_close (GPPort *port)
+ #ifdef HAVE_LIBUSB_WRAP_SYS_DEVICE
+ 	if (gp_port_usb_get_sys_device() == -1) {
+ #endif
++	/* Keep cleaning up even when release_interface fails (typical after the
++	 * camera was unplugged). Returning early here used to skip libusb_close
++	 * and the IRQ-list free, which is the leak reported in #1262. */
+ 	if (libusb_release_interface (port->pl->dh,
+ 				   port->settings.usb.interface) < 0) {
+ 		int saved_errno = errno;
+ 		gp_port_set_error (port, _("Could not release interface %d (%s)."),
+ 				   port->settings.usb.interface,
+ 				   strerror(saved_errno));
+-		return GP_ERROR_IO;
++		ret = GP_ERROR_IO;
++	} else if (port->pl->detached) {
++		if (LOG_ON_LIBUSB_E (libusb_attach_kernel_driver (port->pl->dh, port->settings.usb.interface)))
++			gp_port_set_error (port, _("Could not reattach kernel driver of camera device."));
+ 	}
+ 
+ #if 0
+@@ -611,14 +619,10 @@ gp_libusb1_close (GPPort *port)
+ 			gp_port_set_error (port, _("Could not reset "
+ 						   "USB port (%s)."),
+ 					   strerror(saved_errno));
+-			return (GP_ERROR_IO);
++			ret = GP_ERROR_IO;
+ 		}
+ 	}
+ #endif
+-	if (port->pl->detached) {
+-		if (LOG_ON_LIBUSB_E (libusb_attach_kernel_driver (port->pl->dh, port->settings.usb.interface)))
+-			gp_port_set_error (port, _("Could not reattach kernel driver of camera device."));
+-	}
+ 
+ 	libusb_close (port->pl->dh);
+ #ifdef HAVE_LIBUSB_WRAP_SYS_DEVICE
+@@ -638,7 +642,7 @@ gp_libusb1_close (GPPort *port)
+ 	port->pl->irqs_head = NULL;
+ 	port->pl->irqs_tail = NULL;
+ 	port->pl->dh = NULL;
+-	return GP_OK;
++	return ret;
+ }
+ 
+ static int

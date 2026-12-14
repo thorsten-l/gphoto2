@@ -47,6 +47,7 @@ if [ ! -d "libgphoto2-$LIBGPHOTO2_VERSION" ]; then
     "https://github.com/gphoto/libgphoto2/releases/download/v$LIBGPHOTO2_VERSION/libgphoto2-$LIBGPHOTO2_VERSION.tar.gz"
   tar xf "libgphoto2-$LIBGPHOTO2_VERSION.tar.gz"
 fi
+"$SCRIPT_DIR/patches/apply-libgphoto2-patches.sh" "libgphoto2-$LIBGPHOTO2_VERSION"
 (
   cd "libgphoto2-$LIBGPHOTO2_VERSION"
   ./configure --prefix="$PREFIX"

@@ -8,6 +8,23 @@ The API documentation is in [README_WEBAPI_SERVER.md](README_WEBAPI_SERVER.md).
 
 ### Added
 
+- **Relocatable packages:** `build-scripts/package-linux.sh [amd64|arm64]`
+  (built in a Debian bookworm container, glibc 2.34 or newer) and
+  `build-scripts/package-macos.sh` (from Homebrew's libgphoto2) build a
+  `tar.gz` that runs from wherever it is unpacked: the libraries, the
+  libgphoto2 camera and port drivers, the web app, start scripts that set
+  `CAMLIBS`/`IOLIBS`, and on Linux udev rules for USB access.
+
+- **libgphoto2 patch in the Linux builds** (`build-native.sh`,
+  `package-linux.sh`, the Dockerfile): upstream commit `05e369d45f`
+  (issue #1262, not in a release yet), applied by
+  `build-scripts/patches/apply-libgphoto2-patches.sh`. libgphoto2 2.5.34
+  never closed the USB device when releasing its interface failed: a Canon
+  EOS R100 that answered busy after power-on stayed open in the server, every
+  reconnect failed with "USB device claimed by another program" and leaked one
+  more file descriptor every 3 s. The macOS builds use Homebrew's unpatched
+  libgphoto2.
+
 - **Reconnect a camera that stays busy.** A camera that answers "camera
   busy" (-110) to 3 API calls in a row over at least 5 s is reconnected
   (`camera_note_result()` and `camera_check()` in `camera.c`). Seen with a
