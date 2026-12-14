@@ -67,7 +67,7 @@ save_captured_file(struct mg_connection *c, CameraFilePath *path, int download, 
 {
   char *pathsep;
   static CameraFilePath last;
-  int result;
+  int result = GP_OK;
 
   if (strcmp(path->folder, "/") == 0)
     pathsep = "";
@@ -106,7 +106,7 @@ save_captured_file(struct mg_connection *c, CameraFilePath *path, int download, 
       if (result != GP_OK)
       {
         cli_error_print(_("Could not set folder."));
-        return (result);
+        goto out; /* close the JSON element */
       }
     }
 
@@ -124,7 +124,7 @@ save_captured_file(struct mg_connection *c, CameraFilePath *path, int download, 
          */
         cli_error_print(_("Buggy libcanon.so?"));
       }
-      return (result);
+      goto out; /* close the JSON element */
     }
 
     JSON_PRINTF(c, ",\"keeping_file_on_camera\": %s", (gp_params.flags & FLAGS_KEEP) ? "true" : "false");
@@ -139,13 +139,14 @@ save_captured_file(struct mg_connection *c, CameraFilePath *path, int download, 
       if (result != GP_OK)
       {
         cli_error_print(_("Could not delete image."));
-        return (result);
+        goto out; /* close the JSON element */
       }
     }
   }
 
+out:
   JSON_PRINTF( c, "}" );
-  return GP_OK;
+  return result;
 }
 
 /* wait up to waittime ms for one camera event; a new file is reported

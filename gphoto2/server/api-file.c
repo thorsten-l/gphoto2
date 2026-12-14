@@ -52,7 +52,7 @@ static int list_files(struct mg_connection *c, const char *path)
   for (int i = 0; i < sizeF; i++)
   {
     CL(gp_list_get_name(list, i, &name), list);
-    JSON_PRINTF(c, "%s{ \"name\":\"%s\",\"isFolder\": false }", (i > 0) ? "," : "", name);
+    JSON_PRINTF(c, "%s{ \"name\":\"%s\",\"isFolder\": false }", (sizeD + i > 0) ? "," : "", name);
   }
 
   JSON_PRINTF(c, "],");

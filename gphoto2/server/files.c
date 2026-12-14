@@ -335,7 +335,7 @@ get_path_for_file(const char *folder, const char *name, CameraFileType type, Cam
 int save_camera_file_to_file(
     const char *folder, const char *name, CameraFileType type, CameraFile *file, const char *curname)
 {
-  char *path = NULL, s[1024], c[1024];
+  char *path = NULL, s[1024];
   int res;
   time_t mtime;
   struct utimbuf u;
@@ -357,49 +357,31 @@ int save_camera_file_to_file(
       unlink(curname);
     return (GP_OK);
   }
-  if ((gp_params.flags & FLAGS_QUIET) == 0)
+  /* The server has no terminal to ask "Overwrite?" (the CLI's prompt read
+   * from stdin and failed). Without --force-overwrite an existing file is
+   * kept and the new one is saved as name-1.ext, name-2.ext, ... (a camera
+   * restarts its numbering, e.g. capt0000.jpg after a reconnect). */
+  if ((gp_params.flags & FLAGS_FORCE_OVERWRITE) == 0 && gp_system_is_file(s))
   {
-    while ((gp_params.flags & FLAGS_FORCE_OVERWRITE) == 0 &&
-           gp_system_is_file(s))
+    char base[1024], unique[1024];
+    const char *slash = strrchr(s, gp_system_dir_delim);
+    const char *dot = strrchr(s, '.');
+    int n;
+
+    if (dot == NULL || (slash != NULL && dot < slash))
+      dot = s + strlen(s);
+    snprintf(base, sizeof(base), "%.*s", (int)(dot - s), s);
+    for (n = 1; n < 10000; n++)
     {
-      do
-      {
-        putchar('\007');
-        printf(_("File %s exists. Overwrite? [y|n] "),
-               s);
-        fflush(stdout);
-        if (NULL == fgets(c, sizeof(c) - 1, stdin))
-          return GP_ERROR;
-      } while ((c[0] != 'y') && (c[0] != 'Y') &&
-               (c[0] != 'n') && (c[0] != 'N'));
-
-      if ((c[0] == 'y') || (c[0] == 'Y'))
+      if (snprintf(unique, sizeof(unique), "%s-%d%s", base, n, dot) >= (int)sizeof(unique))
+        return GP_ERROR_FILE_EXISTS; /* name too long */
+      if (!gp_system_is_file(unique))
         break;
-
-      do
-      {
-        printf(_("Specify new filename? [y|n] "));
-        fflush(stdout);
-        if (NULL == fgets(c, sizeof(c) - 1, stdin))
-          return GP_ERROR;
-      } while ((c[0] != 'y') && (c[0] != 'Y') &&
-               (c[0] != 'n') && (c[0] != 'N'));
-
-      if (!((c[0] == 'y') || (c[0] == 'Y')))
-      {
-        if (curname)
-          unlink(curname);
-        return (GP_OK);
-      }
-
-      printf(_("Enter new filename: "));
-      fflush(stdout);
-      if (NULL == fgets(s, sizeof(s) - 1, stdin))
-        return GP_ERROR;
-      s[strlen(s) - 1] = 0;
     }
-    // printf(_("Saving file as %s\n"), s);
-    fflush(stdout);
+    if (n == 10000)
+      return GP_ERROR_FILE_EXISTS;
+    strncpy(s, unique, sizeof(s) - 1);
+    s[sizeof(s) - 1] = '\0';
   }
   path = s;
   while ((path = strchr(path, gp_system_dir_delim)))

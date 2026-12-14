@@ -58,6 +58,15 @@ The API documentation is in [README_WEBAPI_SERVER.md](README_WEBAPI_SERVER.md).
 
 ### Fixed
 
+- `file/list`: invalid JSON (missing comma) for a folder that has both
+  subfolders and files, e.g. the root folder of a Canon EOS camera with
+  captures in "Internal RAM".
+- `capture-image-download`: a file that already exists in the server's
+  working directory made the server ask "Overwrite? [y|n]" on stdin (the
+  CLI prompt), which failed; the capture was lost and the response was
+  invalid JSON. The new file is now saved as `name-1.ext`, `name-2.ext`, ...
+  (`--force-overwrite` still overwrites). An error after the start of an
+  image element now closes the element, so the JSON stays valid.
 - `config/get` of a TEXT setting: the value is JSON-escaped (a `"` or `\`
   in e.g. the artist name broke the JSON).
 - `config/set?v=` accepts an empty value, so a text setting (owner, artist,
