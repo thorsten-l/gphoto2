@@ -9,7 +9,9 @@
 #   SKIP_DEPS=1 build-scripts/package-macos.sh     # skip "brew install"
 #
 # The package runs on the macOS version of the Homebrew bottles it was built
-# from and newer (README.txt names it). Output: build-scripts/dist/
+# from and newer (README.txt names it). For older macOS versions and Intel
+# Macs (no Homebrew any more) use package-macos-source.sh.
+# Output: build-scripts/dist/
 #   gphoto2-webapi-<version>-macos-<arm64|x86_64>.tar.gz
 set -euo pipefail
 
@@ -45,62 +47,6 @@ cp -R "$IOLIB_SRC" "$STAGE/lib/libgphoto2_port/"
 find "$STAGE/lib" -name '*.la' -delete
 chmod -R u+w "$STAGE"
 
-# --- copy all non-system dylibs and rewrite the load paths to @rpath
-python3 "$SCRIPT_DIR/macos/bundle-dylibs.py" "$STAGE"
-
-# --- start scripts
-cat > "$STAGE/env.sh" <<'EOF'
-# sourced by the start scripts: where libgphoto2 finds its drivers
-GPHOTO2_WEBAPI_HOME="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-CAMLIBS="$(ls -d "$GPHOTO2_WEBAPI_HOME"/lib/libgphoto2/*/ | head -1)"
-IOLIBS="$(ls -d "$GPHOTO2_WEBAPI_HOME"/lib/libgphoto2_port/*/ | head -1)"
-export CAMLIBS="${CAMLIBS%/}" IOLIBS="${IOLIBS%/}"
-EOF
-cat > "$STAGE/run-webapi.sh" <<'EOF'
-#!/bin/bash
-# Start the gphoto2-webapi server with the web app on port 8866.
-#   ./run-webapi.sh [extra gphoto2-webapi options]
-#   GPHOTO2_WEBAPI_BIND=127.0.0.1 GPHOTO2_WEBAPI_PORT=8866 ./run-webapi.sh
-# ptpcamerad (Image Capture / Photos) claims a camera as soon as it is
-# plugged in; it is stopped here, the server reconnects by itself.
-. "$(dirname "$0")/env.sh"
-PORT="${GPHOTO2_WEBAPI_PORT:-8866}"
-BIND="${GPHOTO2_WEBAPI_BIND:-0.0.0.0}"
-killall -9 ptpcamerad 2>/dev/null && echo "stopped ptpcamerad"
-exec "$GPHOTO2_WEBAPI_HOME/bin/gphoto2-webapi" --keep "$@" \
-  --server-url="http://$BIND:$PORT" \
-  --html-root="$GPHOTO2_WEBAPI_HOME/share/gphoto2-webapp" \
-  --server
-EOF
-cat > "$STAGE/gphoto2.sh" <<'EOF'
-#!/bin/bash
-# The gphoto2 command line tool of this package, e.g. ./gphoto2.sh --auto-detect
-. "$(dirname "$0")/env.sh"
-exec "$GPHOTO2_WEBAPI_HOME/bin/gphoto2" "$@"
-EOF
-chmod 755 "$STAGE"/*.sh
-
-# oldest macOS the package runs on: the highest "minos" of all its files
-MINOS="$(find "$STAGE/bin" "$STAGE/lib" -type f | while read -r f; do
-  otool -l "$f" 2>/dev/null | awk '/LC_BUILD_VERSION/{b=1} b&&/minos/{print $2; b=0}'
-done | sort -uV | tail -1)"
-cat > "$STAGE/README.txt" <<EOF
-gphoto2-webapi $VERSION for macOS ($ARCH), libgphoto2 $(basename "$CAMLIB_SRC")
-Needs macOS ${MINOS:-?} or newer. Homebrew is not needed.
-
-  ./run-webapi.sh            start the server and the web app: http://<host>:8866/
-  ./gphoto2.sh --auto-detect the gphoto2 command line tool
-
-The directory can be moved anywhere; the start scripts find the libraries and
-camera drivers relative to themselves.
-
-Downloaded with a browser, macOS blocks the unsigned programs. Allow them once:
-  xattr -dr com.apple.quarantine <this directory>
-EOF
-
-ARCHIVE="$DIST_DIR/$NAME-$VERSION-macos-$ARCH.tar.gz"
-tar -C "$WORK" -czf "$ARCHIVE" "$NAME"
-echo
-echo "bundled libraries: $(ls "$STAGE/lib" | grep -c '\.dylib$')"
-echo "needs macOS ${MINOS:-?}"
-ls -l "$ARCHIVE"
+# --- relocatable, start scripts, README.txt, tar.gz
+"$SCRIPT_DIR/macos/finish-package.sh" "$STAGE" "$DIST_DIR" "$VERSION" \
+  "$(basename "$CAMLIB_SRC")" "Homebrew"

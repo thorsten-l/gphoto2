@@ -11,7 +11,8 @@ install them together with the web app
 | `macos/run-webapi.sh` | macOS | stops `ptpcamerad`, starts the server on port 8866 with the web app |
 | `macos/launchagent.sh` | macOS | `install` / `uninstall` / `status` of a LaunchAgent that starts the server at login and restarts it |
 | `package-linux.sh [amd64\|arm64]` | any Docker host | relocatable Linux package, built in a Debian bookworm container: `dist/gphoto2-webapi-<version>-linux-<arch>.tar.gz` |
-| `package-macos.sh` | macOS | relocatable macOS package from Homebrew's libgphoto2: `dist/gphoto2-webapi-<version>-macos-<arch>.tar.gz` |
+| `package-macos.sh` | macOS (Apple Silicon) | relocatable macOS package from Homebrew's libgphoto2: `dist/gphoto2-webapi-<version>-macos-<arch>.tar.gz` |
+| `package-macos-source.sh` | macOS (Intel, Apple Silicon) | the same without Homebrew: all libraries built from release tarballs, libgphoto2 patched, runs on macOS 12 and newer |
 
 ```sh
 build-scripts/build-native.sh        # Linux
@@ -41,7 +42,8 @@ are not in a release yet; a patch that is already in the source is skipped.
 |---|---|---|
 | `libgphoto2-libusb1-close-cleanup.patch` | `05e369d45f` (issue #1262) | the USB device was never closed when releasing its interface failed: a reconnect then failed with "claimed by another program" and leaked a file descriptor every 3 s |
 
-The macOS builds use Homebrew's libgphoto2 without these patches.
+`package-macos-source.sh` applies them too; `build-macos.sh` and
+`package-macos.sh` use Homebrew's libgphoto2 without these patches.
 
 ## Options (environment)
 
@@ -96,10 +98,25 @@ Notes:
     `./install-udev-rules.sh` once, and be a member of the group `plugdev`.
   - On an arm64 Docker host, `amd64` runs emulated and is slow: better build
     it on an x86_64 host.
-- **macOS:**
-  - The package runs on the macOS version of the Homebrew bottles it was
-    built from and newer (`README.txt` names it). Build it on the oldest
-    macOS it should run on, and on an Intel Mac for `x86_64`.
+- **macOS with Homebrew (`package-macos.sh`):** the package runs on the
+  macOS version of the Homebrew bottles it was built from and newer
+  (`README.txt` names it; 26.0 when built on macOS 26). Homebrew supports
+  only Apple Silicon.
+- **macOS from source (`package-macos-source.sh`):**
+  - Needs only Xcode or the Command Line Tools, no Homebrew and no sudo. It
+    downloads and builds pkgconf (build tool), libtool's libltdl, libusb,
+    popt, libexif, IJG libjpeg and libgphoto2 with the patches below, into
+    `build/macos-source/`.
+  - `MACOSX_DEPLOYMENT_TARGET` (default `12.0`) sets the oldest macOS the
+    package runs on.
+  - Without gettext (English messages), libgd and readline; libxml2 and
+    libcurl come from macOS.
+  - The repository needs a generated `./configure`. Without autoconf and
+    automake on the build Mac, run `autoreconf -fi` on another Mac and copy
+    the tree over.
+  - Built and tested for Intel on macOS 15 (`x86_64`, runs on a Mac without
+    Homebrew or Command Line Tools).
+- **macOS (both):**
   - A package downloaded with a browser is blocked by Gatekeeper until
     `xattr -dr com.apple.quarantine gphoto2-webapi` (the programs are signed
     ad hoc, not notarized).
