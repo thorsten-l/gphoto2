@@ -8,6 +8,17 @@ The API documentation is in [README_WEBAPI_SERVER.md](README_WEBAPI_SERVER.md).
 
 ### Added
 
+- **Fast series (burst):** `sequence/start?burst=1[&download=1]` takes an
+  image every `interval` (start to start, 0 = as fast as the camera can)
+  without waiting for its files; the files are collected between the
+  images and, with `download=1`, saved on the server in the background.
+  `sequence/status` lists them in `files` (`downloaded`, `local_file`,
+  `pending_downloads`), phase `collect` after the last image. Canon EOS
+  bodies are released with the remote release without autofocus, because
+  libgphoto2's trigger discards file events not read yet (with capture
+  target "Internal RAM" the camera then stays busy). EOS 550D (RAW + L):
+  about 1 s per image instead of about 3 s.
+
 - **Shutter control and `capture-bulb` for cameras without the Canon EOS
   remote release** (tested with a Panasonic DC-GH5): `set_remote_release()`
   falls back to the `bulb` toggle when `eosremoterelease` does not exist.

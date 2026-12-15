@@ -124,6 +124,8 @@ int webapi_server(GPParams *params)
     int wait = 1000;
     if (job_active())
       wait = 0;
+    else if (seq_is_burst())
+      wait = 0; /* a burst step waits for camera events itself */
     else if (seq_active())
       wait = 20;
     else if (streams > 0)

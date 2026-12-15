@@ -472,15 +472,42 @@ last image (`-110`), the server tries again for up to 15 seconds.
   invalid parameters, HTTP 409 if the camera is busy or (with `bulb`) the
   shutter speed is not "Bulb".
 
+- `http://<server ip>:8866/api/sequence/start?count=20&interval=0&burst=1[&download=1]`
+
+  fast series (burst): the server takes an image every `interval` seconds
+  (start to start; 0 = as fast as the camera can) without waiting for its
+  files. The camera's "file added" events are read between the images;
+  with `download=1` the files are saved in the working directory of the
+  server in the background (one per main loop step, only while no image
+  is due - a long download delays the next image; deleted on the camera
+  unless the server runs with `--keep`). A busy camera (buffer full, still
+  writing) is tried again every 100 ms for up to 30 s. After the last
+  image (or a stop) the sequence collects the remaining files and ends 3 s
+  after the last file. Not combinable with `bulb`.
+
+  - **Canon EOS:** the images are taken with the remote release ("Press
+    Full MF", "Release") **without autofocus** - focus before (e.g.
+    `shutter/half-press` + `shutter/release`, or manual focus). libgphoto2's
+    trigger would discard file events that are not read yet; with capture
+    target "Internal RAM" the camera then waits forever for that file.
+    With "Internal RAM" use `download=1`: the camera keeps each image in
+    its memory until it is downloaded.
+  - **Drive mode:** "Single" (one image per press).
+  - Measured with an EOS 550D (RAW + L): about 1.0 s per image with capture
+    target "Internal RAM" and download, about 1.5 s with the memory card
+    (normal sequence: about 3 s / 6 s).
+
 - `http://<server ip>:8866/api/sequence/status`
 
   ```jsonc
   {
     running: true,
-    phase: "wait",             // "idle", "wait" (pause) or "shot" (image in progress)
+    phase: "wait",             // "idle", "wait" (pause), "shot" (image in progress),
+                               // "collect" (burst: collecting the last files)
     end: null,                 // after the end: "done", "aborted" or "error"
     count: 10, done: 2,
     interval_ms: 5000, bulb_seconds: 0,
+    burst: false, download: false,
     stop_requested: false,
     elapsed_ms: 13355,         // since the start (until the end)
     next_image_in_ms: 3290,    // -1 if no image is pending
@@ -496,12 +523,33 @@ last image (`-110`), the server tries again for up to 15 seconds.
   }
   ```
 
+  A burst has no `files`/`duration_ms` per shot (the files are not assigned
+  to the images) but `trigger_ms` (time of the release command) and
+  `busy_retries`; the files are listed separately:
+
+  ```jsonc
+  {
+    ..., phase: "collect", burst: true, download: true,
+    shots: [ { index: 1, started_ms: 5, trigger_ms: 57, busy_retries: 0, return_code: 0 }, ... ],
+    files: [
+      { path: "/capt0000.jpg", downloaded: true, local_file: "capt0000.jpg", return_code: 0 },
+      { path: "/capt0001.cr2", downloaded: true, local_file: "capt0001.cr2", return_code: 0 }
+    ],
+    file_count: 2,             // including the files waiting for the download
+    pending_downloads: 0,
+    dropped: 0,                // download queue full (512 files)
+    local_folder: "/home/pi",  // with download
+    return_code: 0
+  }
+  ```
+
   The status (with all shots) stays available until the next start.
 
 - `http://<server ip>:8866/api/sequence/stop`
 
-  during a pause the sequence ends at once, during an image after it.
-  Response: the status.
+  during a pause the sequence ends at once, during an image after it. A
+  burst takes no further image but still collects (and downloads) the
+  files of the images taken. Response: the status.
 
 ### server
 

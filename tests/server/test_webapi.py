@@ -18,7 +18,8 @@ Test groups (the read-only group always runs):
             --keep)
   preview   show-preview, capture-movie stream (also ?fps=), preview/stop
             (mirror up/down)
-  sequence  /api/sequence/* (server side image sequences) - takes photos
+  sequence  /api/sequence/* (server side image sequences and bursts; the
+            burst downloads files into the server working directory) - takes photos
   auth      authentication (server started with --auth-enabled; needs
             --user and --password): 401, Basic auth, session token as
             Bearer header and ?token=, CORS preflight
@@ -846,10 +847,62 @@ def sequence_tests(t):
         check(stop["running"] is False and stop["end"] == "aborted" and stop["done"] == 1, f"{stop}")
         check(secs < 1.0, f"stop took {secs:.2f}s")
 
+    def burst_download():
+        data, _, _ = s.json("/api/sequence/start?count=4&interval=0&burst=1&download=1")
+        check(rc(data) == 0, f"start: {data}")
+        st = wait_sequence(s, 180)
+        check(st["burst"] is True and st["download"] is True, f"burst/download {st['burst']}/{st['download']}")
+        check(st["end"] == "done" and st["done"] == 4, f"end {st['end']}, done {st['done']}, rc {rc(st)}")
+        shots = st["shots"]
+        check(len(shots) == 4 and all(rc(x) == 0 for x in shots), f"shots {shots}")
+        files = st["files"]
+        check(len(files) >= 4 and len(files) % 4 == 0, f"{len(files)} files for 4 images: {files}")
+        check(all(f["downloaded"] and f.get("local_file") and rc(f) == 0 for f in files), f"files {files}")
+        check(st["pending_downloads"] == 0 and st["dropped"] == 0, f"pending {st['pending_downloads']}, dropped {st['dropped']}")
+        starts = [x["started_ms"] for x in shots]
+        print(f"      {len(files)} files, {(starts[-1] - starts[0]) / 3:.0f} ms per image, "
+              f"downloaded to {st.get('local_folder')}")
+
+    def burst_interval():
+        data, _, _ = s.json("/api/sequence/start?count=3&interval=4&burst=1&download=1")
+        check(rc(data) == 0, f"start: {data}")
+        st = wait_sequence(s, 120)
+        check(st["end"] == "done" and st["done"] == 3, f"end {st['end']}, done {st['done']}, rc {rc(st)}")
+        starts = [x["started_ms"] for x in st["shots"]]
+        gaps = [b - a for a, b in zip(starts, starts[1:])]
+        print(f"      start to start {gaps} ms, {len(st['files'])} files")
+        # not earlier than requested; a slow camera may need longer
+        check(all(g >= 3900 for g in gaps), f"gaps {gaps} ms (4000 requested)")
+
+    def burst_stop():
+        data, _, _ = s.json("/api/sequence/start?count=50&interval=1&burst=1&download=1")
+        check(rc(data) == 0, f"start: {data}")
+        end = time.monotonic() + 60
+        while time.monotonic() < end:
+            st, _, _ = s.json("/api/sequence/status")
+            if st["done"] >= 2:
+                break
+            time.sleep(0.2)
+        stop, _, _ = s.json("/api/sequence/stop")
+        check(stop["stop_requested"] is True, f"{stop}")
+        st = wait_sequence(s, 120)
+        check(st["end"] == "aborted" and 2 <= st["done"] < 50, f"end {st['end']}, done {st['done']}")
+        check(len(st["files"]) >= st["done"] and st["pending_downloads"] == 0,
+              f"{len(st['files'])} files for {st['done']} images, pending {st['pending_downloads']}")
+        print(f"      aborted after {st['done']} images, {len(st['files'])} files")
+
+    def burst_bad_parameters():
+        data, _, _ = s.json("/api/sequence/start?count=2&interval=0&burst=1&bulb=5", expect_status=400)
+        check(rc(data) == -2, f"burst + bulb: {data}")
+
     for name, func in [
         ("sequence 2 images, pause 1.5 s", sequence_trigger),
         ("sequence: other captures 409", sequence_busy),
         ("sequence: stop during the pause", sequence_stop_in_pause),
+        ("burst 4 images, download", burst_download),
+        ("burst 3 images, interval 4 s", burst_interval),
+        ("burst: stop, files are collected", burst_stop),
+        ("burst + bulb -> 400", burst_bad_parameters),
     ]:
         t.run("sequence", name, func)
 

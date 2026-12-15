@@ -57,9 +57,10 @@ api_capture(struct mg_connection *c, struct mg_http_message *hm)
 {
   if (http_match_uri(hm, "/api/sequence/start"))
   {
-    /* ?count=<1..9999>&interval=<pause s, 0..86400>[&bulb=<1..BULB_MAX_SECONDS>] */
+    /* ?count=<1..9999>&interval=<pause s, 0..86400>[&bulb=<1..BULB_MAX_SECONDS>]
+     * or burst: &burst=1[&download=1], interval = start to start */
     char value[16];
-    int count = 0, bulb = 0;
+    int count = 0, bulb = 0, burst = 0, download = 0;
     long interval_ms = 0;
 
     if (mg_http_get_var(&hm->query, "count", value, sizeof(value)) > 0)
@@ -68,8 +69,18 @@ api_capture(struct mg_connection *c, struct mg_http_message *hm)
       interval_ms = parse_seconds_ms(value);
     if (mg_http_get_var(&hm->query, "bulb", value, sizeof(value)) > 0)
       bulb = atoi(value);
+    if (mg_http_get_var(&hm->query, "burst", value, sizeof(value)) > 0)
+      burst = atoi(value) != 0;
+    if (mg_http_get_var(&hm->query, "download", value, sizeof(value)) > 0)
+      download = atoi(value) != 0;
 
-    if (count < 1 || count > 9999 || interval_ms < 0 || interval_ms > 86400000L || bulb < 0 || bulb > BULB_MAX_SECONDS)
+    if (burst && bulb > 0)
+    {
+      mg_http_reply(c, 400, content_type_application_json,
+                    "{\"error_message\":\"burst and bulb cannot be combined\",\"return_code\":%d}\n",
+                    GP_ERROR_BAD_PARAMETERS);
+    }
+    else if (count < 1 || count > 9999 || interval_ms < 0 || interval_ms > 86400000L || bulb < 0 || bulb > BULB_MAX_SECONDS)
     {
       mg_http_reply(c, 400, content_type_application_json,
                     "{\"error_message\":\"count 1..9999, interval 0..86400 s, bulb 0..%d s\",\"return_code\":%d}\n",
@@ -86,7 +97,7 @@ api_capture(struct mg_connection *c, struct mg_http_message *hm)
     }
     else
     {
-      http_200(c, seq_start(count, interval_ms, bulb));
+      http_200(c, seq_start(count, interval_ms, bulb, burst, download));
     }
   }
 

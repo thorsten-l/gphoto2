@@ -86,6 +86,8 @@ int	save_file_to_file (struct mg_connection *c, Camera *camera, GPContext *conte
 
 /* store a downloaded CameraFile under the CLI file name pattern */
 int	save_camera_file_to_file (const char *folder, const char *fn, CameraFileType type, CameraFile *file, const char *tmpname);
+/* local name of the last file saved by save_camera_file_to_file() */
+extern char last_saved_file[1024];
 
 /* file/get and file/download: read "<folder>/<name>" into memory and send
  * the complete HTTP response (header + data). On an error nothing is sent,
@@ -173,8 +175,12 @@ int	seq_active (void);
 
 /* start a sequence; GP_ERROR_CAMERA_BUSY if a job, sequence or full
  * press is active. bulb_seconds > 0: bulb exposures (caller checks
- * bulb_mode_active()) */
-int	seq_start (int count, long interval_ms, int bulb_seconds);
+ * bulb_mode_active()). burst: trigger every interval_ms (start to start)
+ * without waiting for the files; download: save them in the background */
+int	seq_start (int count, long interval_ms, int bulb_seconds, int burst, int download);
+
+/* TRUE while a burst sequence runs (it waits for camera events itself) */
+int	seq_is_burst (void);
 
 /* stop: at once during a pause, after the current image otherwise */
 void	seq_stop (void);

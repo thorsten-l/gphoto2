@@ -332,6 +332,8 @@ get_path_for_file(const char *folder, const char *name, CameraFileType type, Cam
   return (GP_OK);
 }
 
+char last_saved_file[1024];
+
 int save_camera_file_to_file(
     const char *folder, const char *name, CameraFileType type, CameraFile *file, const char *curname)
 {
@@ -383,6 +385,8 @@ int save_camera_file_to_file(
     strncpy(s, unique, sizeof(s) - 1);
     s[sizeof(s) - 1] = '\0';
   }
+  strncpy(last_saved_file, s, sizeof(last_saved_file) - 1);
+  last_saved_file[sizeof(last_saved_file) - 1] = '\0';
   path = s;
   while ((path = strchr(path, gp_system_dir_delim)))
   {
