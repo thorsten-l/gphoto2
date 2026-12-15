@@ -385,7 +385,7 @@ def basic_tests(t):
         check(data.get("model"), f"no model: {data}")
 
     def config_get_multi():
-        paths = ["/main/capturesettings/autoexposuremode", "/main/imgsettings/iso", "/main/does/not/exist"]
+        paths = ["/main/status/cameramodel", "/main/imgsettings/iso", "/main/does/not/exist"]
         data, _, secs = s.json("/api/config/get-multi?paths=" + urllib.parse.quote(",".join(paths)))
         check(rc(data) == 0, f"return_code {rc(data)}")
         res = data.get("results", [])
@@ -525,6 +525,8 @@ def capture_tests(t):
     def half_press_release():
         for i in range(3):  # repeatable
             data, _, _ = s.json("/api/shutter/half-press", timeout=30)
+            if i == 0 and rc(data) == -6:
+                raise SkipTest("no half press (camera without eosremoterelease)")
             check(rc(data) == 0, f"half-press #{i + 1}: return_code {rc(data)}")
             st, _, _ = s.json("/api/shutter/state")
             check(st["state"] == "half", f"state {st['state']}")

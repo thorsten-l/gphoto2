@@ -238,6 +238,12 @@ void job_start_bulb(struct mg_connection *c, int seconds)
   gettimeofday(&job.started, NULL);
   if (job.result != GP_OK)
     job_finish();
+  else if (remote_release_bulb_toggle)
+  {
+    /* "bulb" toggle: the shutter opens at once, no exposure counter */
+    job.open_ms = 0;
+    job.phase = JOB_PHASE_BULB_EXPOSE;
+  }
 }
 
 static void
@@ -317,7 +323,9 @@ job_step_bulb(void)
     }
     else
     {
-      waittime = job.open_ms + job.seconds * 1000L + BULB_RELEASE_SLACK_MS - now_ms;
+      waittime = job.open_ms + job.seconds * 1000L - now_ms;
+      if (!remote_release_bulb_toggle)
+        waittime += BULB_RELEASE_SLACK_MS;
       if (waittime <= 0)
       {
         job_bulb_release();

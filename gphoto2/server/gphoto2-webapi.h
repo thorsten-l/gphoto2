@@ -219,6 +219,8 @@ extern int shutter_state;           /* SHUTTER_STATE_* */
 extern long shutter_max_hold_ms;    /* automatic release of a full press */
 /* set "eosremoterelease" (e.g. "Press Full AF", "Release") */
 int	set_remote_release (const char *value);
+/* TRUE if set_remote_release() used the "bulb" toggle (no "eosremoterelease") */
+extern int remote_release_bulb_toggle;
 
 /* jobs.c: start / end a job (kind JOB_* in jobs.c) */
 void	job_begin (struct mg_connection *c, int kind);

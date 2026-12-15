@@ -23,7 +23,9 @@
  * shutter.c - Canon EOS remote release and manual shutter control
  *
  * set_remote_release() sets "eosremoterelease" with the single config call
- * (fast and with constant delay - important for bulb timing).
+ * (fast and with constant delay - important for bulb timing). Cameras
+ * without it (e.g. Panasonic) fall back to the "bulb" toggle: full press
+ * and release work, half press is not supported (GP_ERROR_NOT_SUPPORTED).
  * shutter_half_press() / shutter_full_press() keep the shutter pressed; the
  * release is a job (job_start_release() in jobs.c). bulb_mode_active()
  * checks the shutter speed "Bulb".
@@ -58,9 +60,46 @@ int bulb_mode_active(void)
   return active;
 }
 
+/* TRUE if the last set_remote_release() used the "bulb" toggle (cameras
+ * without "eosremoterelease", e.g. Panasonic): the shutter opens at once,
+ * there is no half press and no exposure counter */
+int remote_release_bulb_toggle = FALSE;
+/* the "bulb" toggle is on (set by us) */
+static int bulb_toggle_pressed = FALSE;
+
+/* fallback for cameras without "eosremoterelease": "Press Full ..." sets
+ * "bulb" to 1, "Release" sets it to 0 (only if we pressed it), "Release
+ * Half" does nothing, "Press Half ..." is not supported */
+static int
+set_bulb_toggle(const char *value)
+{
+  CameraWidget *widget = NULL;
+  int on, ret;
+
+  if (strncmp(value, "Press Half", 10) == 0)
+    return GP_ERROR_NOT_SUPPORTED;
+  if (strcmp(value, "Release Half") == 0)
+    return GP_OK;
+  on = (strncmp(value, "Press Full", 10) == 0);
+  if (!on && !bulb_toggle_pressed)
+    return GP_OK; /* nothing pressed */
+
+  ret = gp_camera_get_single_config(gp_params.camera, "bulb", &widget, gp_params.context);
+  if (ret != GP_OK)
+    return ret;
+  ret = gp_widget_set_value(widget, &on);
+  if (ret == GP_OK)
+    ret = gp_camera_set_single_config(gp_params.camera, "bulb", widget, gp_params.context);
+  gp_widget_free(widget);
+  /* after a failed release assume it is off - a retry would fail again */
+  bulb_toggle_pressed = (ret == GP_OK) ? on : FALSE;
+  return ret;
+}
+
 /* press/release the Canon EOS remote release. Uses the single config call:
  * set_config_action() reads the whole config tree first, which delays the
- * command by a variable amount and would falsify the bulb timing. */
+ * command by a variable amount and would falsify the bulb timing.
+ * Cameras without "eosremoterelease" use the "bulb" toggle. */
 int
 set_remote_release(const char *value)
 {
@@ -68,8 +107,16 @@ set_remote_release(const char *value)
   int ret;
 
   ret = gp_camera_get_single_config(gp_params.camera, "eosremoterelease", &widget, gp_params.context);
+  if (ret == GP_ERROR_BAD_PARAMETERS)
+  {
+    /* the camera has no "eosremoterelease" (other errors, e.g. busy, are
+     * returned as they are) */
+    remote_release_bulb_toggle = TRUE;
+    return set_bulb_toggle(value);
+  }
   if (ret != GP_OK)
     return ret;
+  remote_release_bulb_toggle = FALSE;
 
   ret = gp_widget_set_value(widget, LIBGPHOTO2_STR(value));
   if (ret == GP_OK)

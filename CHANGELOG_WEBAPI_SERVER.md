@@ -8,6 +8,16 @@ The API documentation is in [README_WEBAPI_SERVER.md](README_WEBAPI_SERVER.md).
 
 ### Added
 
+- **Shutter control and `capture-bulb` for cameras without the Canon EOS
+  remote release** (tested with a Panasonic DC-GH5): `set_remote_release()`
+  falls back to the `bulb` toggle when `eosremoterelease` does not exist.
+  Full press and bulb set it on, release sets it off; the shutter opens at
+  once, so `capture-bulb` times the exposure from the press
+  (`shutter_open_delay_ms` 0, no release slack). Half press answers
+  `GP_ERROR_NOT_SUPPORTED` (-6). The test suite skips the half press test
+  then, and `config/get-multi` no longer needs the Canon-only
+  `autoexposuremode`.
+
 - **Relocatable packages:** `build-scripts/package-linux.sh [amd64|arm64]`
   (built in a Debian bookworm container, glibc 2.34 or newer) and
   `build-scripts/package-macos.sh` (from Homebrew's libgphoto2) build a
