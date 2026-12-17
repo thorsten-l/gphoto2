@@ -179,6 +179,34 @@ stop_timeout_func(Camera __unused__ *camera, unsigned int id,
 
 #endif
 
+/*
+ * Replace gp_params.camera by a new, unconfigured camera object (no model,
+ * no port). Closing the old one is not enough when no camera is there: a
+ * gp_camera_init() that does not find its USB device drops libgphoto2's use
+ * count below 0 (2.5.34, see build-scripts/patches/). Then every call
+ * returns GP_ERROR_CAMERA_BUSY and gp_camera_exit() does not close the port.
+ */
+int
+camera_renew(void)
+{
+  Camera *camera = NULL;
+#ifdef HAVE_PTHREAD
+  unsigned int id;
+#endif
+
+  CR(gp_camera_new(&camera));
+  gp_camera_exit(gp_params.camera, gp_params.context);
+#ifdef HAVE_PTHREAD
+  /* no thread may use the old object (gp_camera_exit did nothing if "in use") */
+  for (id = 1; id <= MAX_TIMEOUT_THREADS; id++)
+    stop_timeout_func(gp_params.camera, id, NULL);
+  gp_camera_set_timeout_funcs(camera, start_timeout_func, stop_timeout_func, NULL);
+#endif
+  gp_camera_free(gp_params.camera); /* closes the port in any case */
+  gp_params.camera = camera;
+  return GP_OK;
+}
+
 /* Misc functions                                                       */
 /* ------------------------------------------------------------------   */
 
@@ -1000,7 +1028,7 @@ int main(int argc, char **argv, char **envp)
       {
         /* the server waits for a camera and connects it when it appears */
         fprintf(stderr, "No camera detected, the server waits for one.\n");
-        gp_camera_exit(gp_params.camera, gp_params.context);
+        camera_renew();
       }
       else if (ret != GP_OK)
       {

@@ -41,6 +41,7 @@ are not in a release yet; a patch that is already in the source is skipped.
 | Patch | Upstream | Fixes |
 |---|---|---|
 | `libgphoto2-libusb1-close-cleanup.patch` | `05e369d45f` (issue #1262) | the USB device was never closed when releasing its interface failed: a reconnect then failed with "claimed by another program" and leaked a file descriptor every 3 s |
+| `libgphoto2-camera-init-use-count.patch` | own patch, not upstream yet | `gp_camera_init()` dropped the use count below 0 when the USB device was missing: every later call then answered "camera busy" (-110) and the port was never closed |
 
 `package-macos-source.sh` applies them too; `build-macos.sh` and
 `package-macos.sh` use Homebrew's libgphoto2 without these patches.

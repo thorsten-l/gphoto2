@@ -1,0 +1,46 @@
+gp_camera_init: do not drop the use count of the caller
+
+When gp_camera_init() fails because the USB device is not there (or in its
+auto detection), the CRS/CRSL macros run CAMERA_UNUSED. The use count is
+however taken and released by the caller (CHECK_INIT), or not taken at all
+when gp_camera_init() is called directly. camera->pc->used (unsigned char)
+then wraps around to 255: every later call returns GP_ERROR_CAMERA_BUSY at
+once, and gp_camera_exit() only sets exit_requested and never closes the port.
+
+Not reported upstream yet (still in master, 2026-12-16).
+---
+--- a/libgphoto2/gphoto2-camera.c
++++ b/libgphoto2/gphoto2-camera.c
+@@ -166,12 +166,12 @@
+ 	}								\
+ }
+ 
++/* only for gp_camera_init(), which does not own a use count */
+ #define CRSL(c,res,ctx,list)						\
+ {									\
+ 	int r5 = (res);							\
+ 									\
+ 	if (r5 < 0) {							\
+-		CAMERA_UNUSED (c,ctx);                              	\
+ 		gp_list_free (list);					\
+ 		return (r5);						\
+ 	}								\
+@@ -763,11 +763,16 @@
+ 			if (gp_port_usb_find_device (camera->port,
+ 					camera->pc->a.usb_vendor,
+ 					camera->pc->a.usb_product) != GP_OK) {
+-				CRS (camera, gp_port_usb_find_device_by_class
++				/* no CRS(): the use count belongs to the
++				 * caller (CHECK_INIT), dropping it here too
++				 * lets it wrap around to 255 */
++				result = gp_port_usb_find_device_by_class
+ 					(camera->port,
+ 					camera->pc->a.usb_class,
+ 					camera->pc->a.usb_subclass,
+-					camera->pc->a.usb_protocol), context);
++					camera->pc->a.usb_protocol);
++				if (result < 0)
++					return result;
+ 					}
+ 			break;
+ 		default:

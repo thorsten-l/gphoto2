@@ -108,7 +108,7 @@ int webapi_server(GPParams *params)
     else
     {
       puts("camera: none connected, waiting for one ...");
-      gp_camera_exit(gp_params.camera, gp_params.context);
+      camera_close();
     }
     camera_check_at = mg_millis() + CAMERA_CHECK_MS;
     fflush(stdout);

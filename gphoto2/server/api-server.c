@@ -20,8 +20,8 @@
 /*
  * api-server.c - API calls: server and camera information
  *
- * /api/auth/token, /api/camera/status, /api/version, /api/server/shutdown,
- * /api/auto-detect.
+ * /api/auth/token, /api/camera/status, /api/version, /api/server/info,
+ * /api/server/shutdown, /api/auto-detect.
  */
 
 #include "webapi-common.h"
@@ -116,6 +116,15 @@ api_server(struct mg_connection *c, struct mg_http_message *hm)
   else if (http_match_uri(hm, "/api/version"))
   {
     server_http_version(c);
+  }
+
+  else if (http_match_uri(hm, "/api/server/info"))
+  {
+    MG_HTTP_CHUNK_START;
+    mg_http_printf_chunk(c, "{");
+    host_print_info(c);
+    mg_http_printf_chunk(c, ",\"return_code\":0}\n");
+    MG_HTTP_CHUNK_END;
   }
 
   else if (http_match_uri(hm, "/api/server/shutdown"))

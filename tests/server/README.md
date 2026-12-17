@@ -11,7 +11,7 @@ with a camera attached. It needs only Python 3 (standard library).
 
 | group | option | what it does to the camera |
 |---|---|---|
-| basic | always | nothing: version, auto-detect, camera/status, config/list/get/get-multi (and the speed of config/get), file list/get/download/exif, errors (404, 400, missing parameters), keep-alive with mixed requests, one response per request, CORS header and preflight, auth/token, sequence/status and bad sequence parameters |
+| basic | always | nothing: version, auto-detect, camera/status, server/info, config/list/get/get-multi (and the speed of config/get), file list/get/download/exif, errors (404, 400, missing parameters), keep-alive with mixed requests, one response per request, CORS header and preflight, auth/token, sequence/status and bad sequence parameters |
 | write | `--write` | `config/set-index` and `config/set` with the current ISO value (no real change) |
 | preview | `--preview` | live view (mirror up): show-preview, capture-movie stream (frame rate, frames change, `?fps=5`, reopen, two streams, API during streams), preview/stop closes the streams; mirror down at the end |
 | capture | `--capture` | takes about 6 photos: capture-image, trigger-capture (also `?timeout=0`), half press x3 + release, full press + busy answers (409) + release, requests during a capture job; `--slow` adds the automatic release (`max_seconds`) |

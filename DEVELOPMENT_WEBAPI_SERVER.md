@@ -55,7 +55,8 @@ HTTP side:
 | `camera.c` | camera connection: `camera_check()`, reconnect |
 | `stream.c` | capture-movie MJPEG streams (`stream_movie_frames()`) |
 | `webcfg.c` | settings and the config file `$HOME/.gphoto/webapi.config` |
-| `api-server.c` | `/api/auth/token`, `/api/camera/status`, `/api/version`, `/api/server/shutdown`, `/api/auto-detect` |
+| `host.c` | host name, OS, CPU and memory of the host (`host_print_info()`, Linux and macOS) |
+| `api-server.c` | `/api/auth/token`, `/api/camera/status`, `/api/version`, `/api/server/info`, `/api/server/shutdown`, `/api/auto-detect` |
 | `api-capture.c` | `/api/sequence/...`, `/api/trigger-capture`, `/api/shutter/...`, `/api/capture-bulb`, `/api/capture-image(-download)` |
 | `api-preview.c` | `/api/show-preview`, `/api/capture-movie`, `/api/preview/stop` |
 | `api-config.c` | `/api/config/...` |

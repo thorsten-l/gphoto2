@@ -103,7 +103,7 @@ gphoto2_webapi_SOURCES      += server/capture.c
 gphoto2_webapi_SOURCES      += server/shutter.c
 gphoto2_webapi_SOURCES      += server/jobs.c
 gphoto2_webapi_SOURCES      += server/sequence.c
-# HTTP side: main loop, routing, helpers, auth, camera connection, streams, settings
+# HTTP side: main loop, routing, helpers, auth, camera connection, streams, settings, host
 gphoto2_webapi_SOURCES      += server/server.c
 gphoto2_webapi_SOURCES      += server/router.c
 gphoto2_webapi_SOURCES      += server/http.c
@@ -111,6 +111,7 @@ gphoto2_webapi_SOURCES      += server/auth.c
 gphoto2_webapi_SOURCES      += server/camera.c
 gphoto2_webapi_SOURCES      += server/stream.c
 gphoto2_webapi_SOURCES      += server/webcfg.c
+gphoto2_webapi_SOURCES      += server/host.c
 # the API calls
 gphoto2_webapi_SOURCES      += server/api-server.c
 gphoto2_webapi_SOURCES      += server/api-capture.c

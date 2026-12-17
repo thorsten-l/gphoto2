@@ -72,6 +72,10 @@ void dissolve_filename ( const char *folder, const char *filename, char **newfol
 /* strncpy that converts to lower case and always terminates dst */
 size_t strncpy_lower(char *dst, const char *src, size_t count);
 
+/* close gp_params.camera and replace it by a new object without model and
+ * port (webapi-main.c) */
+int camera_renew(void);
+
 /* ----------------------------------------------------- files (CLI parts) */
 
 /* TRUE if the camera has data of the given type for folder/filename */

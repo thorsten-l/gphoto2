@@ -553,6 +553,24 @@ last image (`-110`), the server tries again for up to 15 seconds.
 
 ### server
 
+- `http://<server ip>:8866/api/server/info`
+
+  information about the host the server runs on; memory sizes in bytes
+  ```jsonc
+  { hostname: "faramir",
+    os: { name: "Ubuntu 24.04.1 LTS", kernel: "Linux", kernel_release: "6.8.0-49-generic" },
+    cpu: { architecture: "x86_64", model: "Intel(R) Core(TM) i5-8259U CPU @ 2.30GHz", cores: 8 },
+    memory: { total: 16694710272, available: 12884901888, used: 3809808384,
+              swap_total: 4294963200, swap_used: 0 },
+    return_code: 0 }
+  ```
+
+  `available` is the memory usable without swapping, `used` is
+  `total - available`. Unknown values are `""` or `0` (e.g. `model` on many
+  ARM boards). In a Docker container `hostname` and `os.name` are those of
+  the container. Like all API calls it is public unless the server runs with
+  `--auth-enabled`.
+
 - `http://<server ip>:8866/api/server/shutdown` 
 
   shutdown http server

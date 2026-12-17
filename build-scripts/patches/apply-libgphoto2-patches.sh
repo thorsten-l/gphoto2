@@ -5,7 +5,7 @@
 #
 #   apply-libgphoto2-patches.sh <libgphoto2 source directory>
 #
-# libgphoto2-*.patch are upstream commits that are not in a release yet.
+# libgphoto2-*.patch are fixes that are not in a libgphoto2 release yet.
 # A patch that is already in the source (a newer release) is skipped.
 #
 #   libgphoto2-libusb1-close-cleanup.patch
@@ -15,6 +15,11 @@
 #     in the server, every reconnect fails with "claimed by another
 #     program" and leaks one more file descriptor (seen with a Canon EOS
 #     R100 on libgphoto2 2.5.34).
+#
+#   libgphoto2-camera-init-use-count.patch
+#     own patch, not upstream yet: gp_camera_init dropped the use count of
+#     the caller when the USB device was missing; it wrapped around, every
+#     later call returned "camera busy" and the port was never closed.
 set -e
 
 PATCH_DIR="$(cd "$(dirname "$0")" && pwd)"

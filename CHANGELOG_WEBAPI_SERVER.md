@@ -8,6 +8,10 @@ The API documentation is in [README_WEBAPI_SERVER.md](README_WEBAPI_SERVER.md).
 
 ### Added
 
+- **`/api/server/info`**: host name, operating system, CPU (architecture,
+  model, cores) and memory of the host the server runs on (`host.c`, Linux
+  and macOS).
+
 - **Fast series (burst):** `sequence/start?burst=1[&download=1]` takes an
   image every `interval` (start to start, 0 = as fast as the camera can)
   without waiting for its files; the files are collected between the
@@ -78,6 +82,17 @@ The API documentation is in [README_WEBAPI_SERVER.md](README_WEBAPI_SERVER.md).
   `ownername` and `copyright` are blocked as well.
 
 ### Fixed
+
+- **Camera "busy" forever after it was missing once.** When the server
+  started while the last used camera (`~/.gphoto/settings`) was switched
+  off, every call answered `-110` after the camera came back, and the
+  reconnects failed with "claimed by another program" and leaked file
+  descriptors. Cause: libgphoto2 2.5.34 drops its use count below 0 when
+  `gp_camera_init()` does not find the USB device. The server now takes a new
+  camera object whenever the camera is closed (`camera_close()`,
+  `camera_renew()`), and the patched libgphoto2 builds get
+  `libgphoto2-camera-init-use-count.patch`. Calls without a camera now
+  answer `-105` (no camera) instead of `-110`.
 
 - `file/list`: invalid JSON (missing comma) for a folder that has both
   subfolders and files, e.g. the root folder of a Canon EOS camera with

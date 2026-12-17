@@ -40,7 +40,7 @@ extern WebAPIServerConfig webcfg;
 
 /* ------------------------------------------------------------------
  * Internal interface of the HTTP side (server.c, router.c, http.c,
- * auth.c, camera.c, stream.c, webcfg.c, api-*.c)
+ * auth.c, camera.c, stream.c, webcfg.c, host.c, api-*.c)
  */
 
 /* http.c: response helpers */
@@ -78,6 +78,8 @@ extern int camera_fixed_port;        /* --port given: no auto detection */
 extern unsigned long camera_check_at;
 /* "connected", "model", "port" members of a JSON object */
 void	camera_print_info (struct mg_connection *c);
+/* close the camera; without a fixed port also forget its model and port */
+void	camera_close (void);
 /* idle: probe the camera, reconnect a lost one (streams: open streams) */
 void	camera_check (int streams);
 
@@ -118,6 +120,9 @@ int	stream_movie_frames (struct mg_mgr *mgr);
 
 /* webcfg.c */
 void	webcfg_write_config (void);
+
+/* host.c: "hostname", "os", "cpu", "memory" members of a JSON object */
+void	host_print_info (struct mg_connection *c);
 
 /* router.c: the mongoose event handler */
 void	fn (struct mg_connection *c, int ev, void *ev_data);

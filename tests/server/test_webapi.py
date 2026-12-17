@@ -385,6 +385,19 @@ def basic_tests(t):
         check(data.get("connected") is True, f"camera not connected: {data}")
         check(data.get("model"), f"no model: {data}")
 
+    def server_info():
+        data, _, _ = s.json("/api/server/info")
+        check(rc(data) == 0, f"return_code {rc(data)}")
+        check(data.get("hostname"), f"no hostname: {data}")
+        check(data["os"].get("name") and data["os"].get("kernel_release"), f"os {data['os']}")
+        check(data["cpu"].get("architecture") and data["cpu"].get("cores", 0) >= 1, f"cpu {data['cpu']}")
+        mem = data["memory"]
+        check(0 < mem["available"] <= mem["total"], f"memory {mem}")
+        check(mem["used"] == mem["total"] - mem["available"], f"memory {mem}")
+        check(0 <= mem["swap_used"] <= mem["swap_total"], f"swap {mem}")
+        print(f"      {data['hostname']}: {data['os']['name']}, {data['cpu']['architecture']}, "
+              f"{mem['total'] / 2**30:.1f} GiB")
+
     def config_get_multi():
         paths = ["/main/status/cameramodel", "/main/imgsettings/iso", "/main/does/not/exist"]
         data, _, secs = s.json("/api/config/get-multi?paths=" + urllib.parse.quote(",".join(paths)))
@@ -454,7 +467,8 @@ def basic_tests(t):
         ("keep-alive, mixed requests", keep_alive),
         ("capture-bulb bad parameters -> 400", bulb_bad_parameters),
         ("preview/stop without stream", preview_stop_idle),
-        ("camera/status", camera_status), ("config/get-multi", config_get_multi),
+        ("camera/status", camera_status), ("server/info", server_info),
+        ("config/get-multi", config_get_multi),
         ("config/get with full path is fast", config_get_speed),
         ("CORS preflight (OPTIONS)", cors_preflight), ("auth/token info", auth_token_info),
         ("sequence/status, bad parameters -> 400", sequence_status_and_bad_params),

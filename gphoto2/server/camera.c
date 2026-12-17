@@ -83,6 +83,24 @@ camera_lost_error(int r)
          (r <= GP_ERROR_IO_SUPPORTED_SERIAL && r >= GP_ERROR_IO_LOCK);
 }
 
+/*
+ * Close the camera. An auto detected camera gets a new camera object without
+ * model and port: API calls then search for a camera (and answer "no
+ * camera") instead of opening a USB device that is gone, see camera_renew().
+ */
+void
+camera_close(void)
+{
+  CameraAbilities a;
+
+  memset(&a, 0, sizeof(a));
+  gp_camera_get_abilities(gp_params.camera, &a);
+  if (camera_fixed_port || a.model[0] == 0)
+    gp_camera_exit(gp_params.camera, gp_params.context);
+  else
+    camera_renew();
+}
+
 static int
 camera_connect(void)
 {
@@ -90,7 +108,7 @@ camera_connect(void)
   const char *model = NULL, *path = NULL;
   int r;
 
-  gp_camera_exit(gp_params.camera, gp_params.context);
+  camera_close();
 
   if (!camera_fixed_port)
   {
@@ -227,7 +245,7 @@ camera_reconnect(void)
   }
   else
   {
-    gp_camera_exit(gp_params.camera, gp_params.context); /* camera_check() tries again */
+    camera_close(); /* camera_check() tries again */
     printf("camera: reconnect failed (%s), searching ...\n", gp_result_as_string(r));
   }
   fflush(stdout);
@@ -299,6 +317,6 @@ camera_check(int streams)
       fflush(stdout);
       claim_hint_shown = TRUE;
     }
-    gp_camera_exit(gp_params.camera, gp_params.context); /* try again next time */
+    camera_close(); /* try again next time */
   }
 }
