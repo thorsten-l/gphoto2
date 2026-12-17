@@ -4,13 +4,14 @@ All notable changes of the `gphoto2-webapi` REST server
 (`WEBAPI_SERVER_VERSION` in `gphoto2/server/gphoto2-webapi.h`).
 The API documentation is in [README_WEBAPI_SERVER.md](README_WEBAPI_SERVER.md).
 
-## Unreleased
+## 1.3.2 - 2026-12-17
 
 ### Added
 
-- **`/api/server/info`**: host name, operating system, CPU (architecture,
-  model, cores) and memory of the host the server runs on (`host.c`, Linux
-  and macOS).
+- **`/api/server/info`**: host name, operating system and kernel, CPU
+  (architecture, model, cores), memory and swap of the host the server runs
+  on (`host.c`; Linux from `/proc`, macOS from `sysctl`/Mach). Shown on the
+  new server page of the web app.
 
 - **Fast series (burst):** `sequence/start?burst=1[&download=1]` takes an
   image every `interval` (start to start, 0 = as fast as the camera can)
@@ -33,29 +34,6 @@ The API documentation is in [README_WEBAPI_SERVER.md](README_WEBAPI_SERVER.md).
   then, and `config/get-multi` no longer needs the Canon-only
   `autoexposuremode`.
 
-- **Relocatable packages:** `build-scripts/package-linux.sh [amd64|arm64]`
-  (built in a Debian bookworm container, glibc 2.34 or newer) and
-  `build-scripts/package-macos.sh` (from Homebrew's libgphoto2) build a
-  `tar.gz` that runs from wherever it is unpacked: the libraries, the
-  libgphoto2 camera and port drivers, the web app, start scripts that set
-  `CAMLIBS`/`IOLIBS`, and on Linux udev rules for USB access.
-- `build-scripts/package-macos-source.sh`: the macOS package without
-  Homebrew, for Intel Macs (Homebrew supports only Apple Silicon) and older
-  macOS versions. Builds pkgconf, libltdl, libusb, popt, libexif, IJG libjpeg
-  and the patched libgphoto2 from release tarballs; runs on macOS 12 and
-  newer (`MACOSX_DEPLOYMENT_TARGET`). The common last step of both macOS
-  package scripts is `build-scripts/macos/finish-package.sh`.
-
-- **libgphoto2 patch in the Linux builds** (`build-native.sh`,
-  `package-linux.sh`, the Dockerfile): upstream commit `05e369d45f`
-  (issue #1262, not in a release yet), applied by
-  `build-scripts/patches/apply-libgphoto2-patches.sh`. libgphoto2 2.5.34
-  never closed the USB device when releasing its interface failed: a Canon
-  EOS R100 that answered busy after power-on stayed open in the server, every
-  reconnect failed with "USB device claimed by another program" and leaked one
-  more file descriptor every 3 s. `package-macos-source.sh` applies it as
-  well; the Homebrew based macOS builds use the unpatched libgphoto2.
-
 - **Reconnect a camera that stays busy.** A camera that answers "camera
   busy" (-110) to 3 API calls in a row over at least 5 s is reconnected
   (`camera_note_result()` and `camera_check()` in `camera.c`). Seen with a
@@ -72,6 +50,7 @@ The API documentation is in [README_WEBAPI_SERVER.md](README_WEBAPI_SERVER.md).
   Canon EOS camera reports its properties afresh (e.g. the date/time after
   daylight saving time was switched in the camera menu - libgphoto2 keeps
   returning the value of the last report).
+
 - **Write block list for camera models** (`write_blocked` in `camera.c`):
   `config/set` and `config/set-index` refuse settings that hang a camera
   model with `-6` (not supported) without touching the camera;
@@ -107,6 +86,46 @@ The API documentation is in [README_WEBAPI_SERVER.md](README_WEBAPI_SERVER.md).
   in e.g. the artist name broke the JSON).
 - `config/set?v=` accepts an empty value, so a text setting (owner, artist,
   copyright) can be cleared.
+
+### Build
+
+- **Relocatable packages:** `build-scripts/package-linux.sh [amd64|arm64]`
+  (built in a Debian bookworm container, glibc 2.34 or newer) and
+  `build-scripts/package-macos.sh` (from Homebrew's libgphoto2) build a
+  `tar.gz` that runs from wherever it is unpacked: the libraries, the
+  libgphoto2 camera and port drivers, the web app, start scripts that set
+  `CAMLIBS`/`IOLIBS`, and on Linux udev rules for USB access.
+
+- `build-scripts/package-macos-source.sh`: the macOS package without
+  Homebrew, for Intel Macs (Homebrew supports only Apple Silicon) and older
+  macOS versions. Builds pkgconf, libltdl, libusb, popt, libexif, IJG libjpeg
+  and the patched libgphoto2 from release tarballs; runs on macOS 12 and
+  newer (`MACOSX_DEPLOYMENT_TARGET`). The common last step of both macOS
+  package scripts is `build-scripts/macos/finish-package.sh`.
+
+- **libgphoto2 patch in the Linux builds** (`build-native.sh`,
+  `package-linux.sh`, the Dockerfile): upstream commit `05e369d45f`
+  (issue #1262, not in a release yet), applied by
+  `build-scripts/patches/apply-libgphoto2-patches.sh`. libgphoto2 2.5.34
+  never closed the USB device when releasing its interface failed: a Canon
+  EOS R100 that answered busy after power-on stayed open in the server, every
+  reconnect failed with "USB device claimed by another program" and leaked one
+  more file descriptor every 3 s. `package-macos-source.sh` applies it as
+  well; the Homebrew based macOS builds use the unpatched libgphoto2.
+
+- Second libgphoto2 patch, `libgphoto2-camera-init-use-count.patch` (not
+  reported upstream yet): when `gp_camera_init()` fails because the USB
+  device is missing, libgphoto2 2.5.34 drops the use count of the caller,
+  so `camera->pc->used` wraps around to 255. Every later call then answers
+  "camera busy" at once, and `gp_camera_exit()` never closes the port.
+  Applied in the same builds as the first patch.
+
+### Documentation
+
+- `SECURITY_AUDIT.md`: findings of a security audit of the server and the
+  web app (open by default to the network and to foreign web pages, GET for
+  actions that change data, no TLS, unescaped camera strings in the web app)
+  with recommendations.
 
 ## 1.3.1 - 2026-12-13
 
